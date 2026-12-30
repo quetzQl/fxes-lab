@@ -120,9 +120,36 @@ def pong_image():
 # Decode more specific patterns first.
 ROWS.sort(key=lambda r:int(r['word1_mask'],16).bit_count(),reverse=True)
 def signed(x,n): return x-(1<<n) if x&(1<<(n-1)) else x
+# ES/ES+ matrix, https://casiocalc.wikidot.com/keyboard
+KEY_GRID = (
+    ('SHIFT', 'ALPHA', 'UP', 'RIGHT', 'MODE', '.', '.'),
+    ('CALC', 'INTEGRAL', 'LEFT', 'DOWN', 'RECIP', 'LOGBASE', '.'),
+    ('FRAC', 'SQRT', 'SQUARE', 'POWER', 'LOG', 'LN', '.'),
+    ('NEG', 'DMS', 'HYP', 'SIN', 'COS', 'TAN', '0'),
+    ('RCL', 'ENG', 'LPAREN', 'RPAREN', 'SD', 'MPLUS', 'DOT'),
+    ('7', '8', '9', 'DEL', 'AC', '.', 'EXP'),
+    ('4', '5', '6', 'MUL', 'DIV', '.', 'ANS'),
+    ('1', '2', '3', 'PLUS', 'MINUS', '.', 'EQ'),
+)
+KEYS = {name: (1 << col, 128 >> row)
+        for row, names in enumerate(KEY_GRID)
+        for col, name in enumerate(names) if name != '.'}
+
 class CPU:
  def __init__(self,code=b''):
   self.code=code; self.r=[0]*16; self.mem=bytearray(65536); self.pc=0; self.sp=0x8dfe; self.c=self.z=self.s=self.ov=self.hc=0; self.steps=0; self.ea=0
+  self.held=set()
+  self.latched=set()
+  self.raw_ki=None
+  self.scan()
+ def scan(self):
+  value=255
+  for key in self.held | self.latched:
+   col,row=KEYS[key]
+   if self.mem[0xF046] & col:
+    value &= ~row
+  self.mem[0xF040]=value if self.raw_ki is None else self.raw_ki
+  return self.mem[0xF040]
  def get(self,n,w=8): return sum(self.r[n+i]<<(8*i) for i in range(w//8))
  def put(self,n,v,w=8):
   for i in range(w//8):self.r[n+i]=(v>>(8*i))&255
@@ -173,7 +200,9 @@ class CPU:
    else:raise RuntimeError('Unsupported memory addressing '+b)
    if op=='ST':
     for i in range(w//8):self.mem[(addr+i)&65535]=(self.get(n,w)>>(8*i))&255
+    self.scan()
    else:
+    self.scan()
     v=sum(self.mem[(addr+i)&65535]<<(8*i) for i in range(w//8));self.put(n,v,w);self.flags(v,w)
    if b=='[EA+]':self.ea=(self.ea+w//8)&65535
   elif word>>12==12 and n<15:
@@ -195,7 +224,7 @@ def decode(code,p):
  return 2,'UNKNOWN / truncated'
 class App:
  def __init__(self):
-  self.root=tk.Tk();self.root.title('U8 Lab 0.2 | Development simulator');self.root.geometry('1100x760');self.cpu=CPU(demo());self.running=False;self.job=None;self.breakpoints=set();self.history=deque(maxlen=500);self.source=None
+  self.root=tk.Tk();self.root.title('U8 Lab 0.2 | Development simulator');self.root.geometry('1140x860');self.cpu=CPU(demo());self.running=False;self.job=None;self.breakpoints=set();self.history=deque(maxlen=500);self.source=None
   bar=ttk.Frame(self.root,padding=6);bar.pack(fill='x')
   for name,fn in [('Open BIN',self.open),('Open ASM / C',self.build),('Demo',self.load_demo),('Pong',self.pong),('Step',self.step),('Run',self.run),('Pause',self.pause),('Reset',self.reset),('Export VRAM',self.export)]:ttk.Button(bar,text=name,command=fn).pack(side='left',padx=2)
   ttk.Label(bar,text='Batch').pack(side='left');self.speed=tk.IntVar(value=64);ttk.Spinbox(bar,from_=1,to=4096,textvariable=self.speed,width=6).pack(side='left')
@@ -205,7 +234,23 @@ class App:
   self.reg=ttk.Label(left,font=('Consolas',11),justify='left');self.reg.pack(pady=8)
   frame=ttk.Frame(left);frame.pack(fill='x');ttk.Label(frame,text='Memory (hex)').pack(side='left');self.addr=ttk.Entry(frame,width=8);self.addr.insert(0,'F800');self.addr.pack(side='left');ttk.Button(frame,text='Inspect',command=self.refresh).pack(side='left');ttk.Button(frame,text='Edit byte',command=self.edit).pack(side='left')
   self.dump=ttk.Label(left,font=('Consolas',10),justify='left');self.dump.pack(anchor='w',pady=5)
-  ttk.Label(left,text='Raw keyboard register injection (not a key matrix)').pack(anchor='w');ttk.Button(left,text='Set KI low / high',command=self.keys).pack(anchor='w')
+  controls=ttk.Frame(left); controls.pack(fill='x')
+  self.kistatus=ttk.Label(controls); self.kistatus.pack(side='left')
+  ttk.Button(controls,text='Raw KI',command=self.keys).pack(side='right')
+  ttk.Button(controls,text='Release all',command=self.release_all).pack(side='right')
+  ttk.Label(left,text='Click to latch or release a key. Hold arrow keys while the display has focus.').pack()
+  pad=ttk.Frame(left); pad.pack()
+  self.buttons={}
+  for i,row in enumerate(KEY_GRID):
+   for j,key in enumerate(row):
+    if key=='.': continue
+    button=tk.Button(pad,text=key,width=8,padx=0,pady=0,command=lambda k=key:self.toggle(k))
+    button.grid(row=i,column=j,sticky='nsew')
+    self.buttons[key]=button
+  self.screen.bind('<Button-1>',lambda e:self.screen.focus_set())
+  self.screen.bind('<KeyPress>',lambda e:self.arrow(e,True))
+  self.screen.bind('<KeyRelease>',lambda e:self.arrow(e,False))
+  self.screen.bind('<FocusOut>',self.blur)
   tabs=ttk.Notebook(right);tabs.pack(fill='both',expand=True)
   dis=ttk.Frame(tabs);tabs.add(dis,text='Disassembly');self.tree=ttk.Treeview(dis,columns=('addr','bytes','op'),show='headings',selectmode='browse');self.tree.pack(fill='both',expand=True)
   for k,w in [('addr',70),('bytes',100),('op',220)]:self.tree.heading(k,text=k.upper());self.tree.column(k,width=w)
@@ -273,19 +318,43 @@ class App:
    if v is None:return
    self.cpu.mem[a]=int(v,16);self.refresh()
   except Exception as e:messagebox.showerror('Invalid byte',str(e))
+ def release_all(self):
+  self.cpu.latched.clear()
+  self.blur()
+  self.cpu.raw_ki=None
+  self.cpu.mem[0xf041]=0
+  self.refresh()
+ def blur(self,event=None):
+  self.cpu.held.clear()
+  self.cpu.scan()
+ def toggle(self,key):
+  self.cpu.raw_ki=None
+  self.cpu.latched.symmetric_difference_update({key})
+  self.screen.focus_set()
+  self.refresh()
+ def arrow(self,event,down):
+  key=event.keysym.upper()
+  if key in ('UP','DOWN','LEFT','RIGHT'):
+   self.cpu.raw_ki=None
+   (self.cpu.held.add if down else self.cpu.held.discard)(key)
+   self.refresh()
  def keys(self):
   self.pause();v=simpledialog.askstring('Raw KI injection','Two hex bytes (low high), e.g. 01 00')
   if v is None:return
   try:
    b=bytes.fromhex(v)
    if len(b)!=2:raise ValueError('Enter exactly two bytes')
-   self.cpu.mem[0xf040:0xf042]=b;self.refresh()
+   self.cpu.latched.clear();self.cpu.raw_ki=b[0];self.cpu.mem[0xf040:0xf042]=b;self.refresh()
   except ValueError as e:messagebox.showerror('Invalid input',str(e))
  def export(self):
   f=filedialog.asksaveasfilename(defaultextension='.bin');
   if f:Path(f).write_bytes(self.cpu.mem[0xf800:0xfa00])
  def refresh(self):
-  c=self.cpu;self.reg.config(text='  '.join(f'R{i}:{v:02X}' for i,v in enumerate(c.r[:8]))+'\n'+'  '.join(f'R{i+8}:{v:02X}' for i,v in enumerate(c.r[8:]))+f'\nPC:{c.pc:04X} SP:{c.sp:04X} EA:{c.ea:04X} C:{c.c} Z:{c.z} S:{c.s} OV:{c.ov} Steps:{c.steps}')
+  c=self.cpu
+  self.kistatus.config(text=f"KO {c.mem[0xf046]:02X}   KI {c.scan():02X}   "+("Matrix" if c.raw_ki is None else "Raw"))
+  for key,button in self.buttons.items():
+   button.config(relief='sunken' if key in c.held or key in c.latched else 'raised')
+  self.reg.config(text='  '.join(f'R{i}:{v:02X}' for i,v in enumerate(c.r[:8]))+'\n'+'  '.join(f'R{i+8}:{v:02X}' for i,v in enumerate(c.r[8:]))+f'\nPC:{c.pc:04X} SP:{c.sp:04X} EA:{c.ea:04X} C:{c.c} Z:{c.z} S:{c.s} OV:{c.ov} Steps:{c.steps}')
   data=bytes(c.mem[0xf800:0xfa00])
   if data!=self.last_pixels:
    for y in range(32):
@@ -304,6 +373,18 @@ if __name__=='__main__':
   c=CPU(demo());[c.step() for _ in range(10)];assert c.mem[0xf800]==255 and c.mem[0xf810]==255
   code,_=pong_image();assert hashlib.sha256(code).hexdigest()=='abeb2c42ef2d0148341434b4706f28c92d04c238b2da6421a8687c1b94240a45';c=CPU(code);[c.step() for _ in range(200)];assert c.mem[0xf81b]==2
   code,_=assemble('mov er2,#0\nmov r0,#42\nst r0,[er2]\nl r1,[er2]');c=CPU(code);[c.step() for _ in range(4)];assert c.r[1]==42
-  print('Demo, Pong and load/store tests passed')
+  for key,(ko,ki) in KEYS.items():
+   c=CPU(assemble(f'mov r0,#{ko}\nst r0,0F046h\nl r1,0F040h')[0])
+   c.held.add(key)
+   assert c.scan()==255
+   for _ in range(3): c.step()
+   assert c.r[1]==255-ki, key
+   c.held.clear()
+   assert c.scan()==255
+  c.held={'UP','LEFT','DOWN'}
+  for ko,ki in [(4,0x3f),(8,0xbf),(12,0x3f),(0,255)]:
+   c.mem[0xf046]=ko
+   assert c.scan()==ki
+  print('Demo, Pong, load/store and keyboard tests passed')
  else:
   a=App();a.root.mainloop()

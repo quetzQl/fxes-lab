@@ -30,4 +30,21 @@ Run `python emulator.py --test` to check the display demo, the original Pong bin
 
 ## Limits
 
-The simulator implements part of the instruction set with flat data memory. It does not boot calculator firmware or emulate precise hardware timing. Keyboard input sets raw register values. Physical fx-991ES PLUS 2nd Edition compatibility remains unverified.
+The simulator implements part of the instruction set with flat data memory. It does not boot calculator firmware or emulate precise hardware timing. Raw KI injection overrides the low matrix byte until a key is selected or all keys are released. Physical fx-991ES PLUS 2nd Edition compatibility remains unverified.
+
+## Keyboard preview
+
+The [ES/ES+ keyboard diagram](https://casiocalc.wikidot.com/keyboard) maps 49 keys. Click any button to latch it, then click again to release. For momentary arrows, click the LCD and hold a direction. Release all clears the raw override and held keys. Pong only draws the paddles.
+
+To test without a program, pause, edit F046 to 04, then click UP. KI should change from FF to 7F. LEFT alone gives BF. Both give 3F. Selecting multiple columns combines the inputs. The simulator models ideal switches without ghosting, scan delays, wake interrupts or board identification pins.
+
+In C, select a column before testing a key. Other keys in the same row share its input bit. This example assumes the simulated response is immediate.
+
+```c
+unsigned char saved = FX_KO_LOW;
+FX_SELECT_KEY(FX_KEY_UP);
+if (FX_KEY_PRESSED(FX_KEY_UP)) FX_SET_PIXEL(10, 10);
+FX_KO_LOW = saved;
+```
+
+Hardware settling time and fx-991ES PLUS 2nd Edition compatibility have not been tested. The header uses the original small-model address assumptions.
