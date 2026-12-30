@@ -3,6 +3,7 @@ from tkinter import filedialog, messagebox, ttk, simpledialog
 from collections import deque
 import subprocess
 import re, struct, hashlib
+from functools import lru_cache
 from pathlib import Path
 import csv, sys
 ROOT=Path(__file__).parent
@@ -15,6 +16,9 @@ class AsmError(ValueError): pass
 def number(s,labels):
  s=s.strip().upper()
  if s in labels:return labels[s]
+ expr=re.fullmatch(r'([\w.$]+)\s*([+-])\s*(\w+)',s)
+ if expr:
+  return number(expr[1],labels)+(1 if expr[2]=='+' else -1)*number(expr[3],labels)
  if re.fullmatch(r'[+-]?[0-9A-F]+H',s):return int(s[:-1],16)
  if re.fullmatch(r'[+-]?\d+',s):return int(s,10)
  if re.fullmatch(r'[+-]?0X[0-9A-F]+',s):return int(s,16)
@@ -57,7 +61,17 @@ def match(t,a,labels,pc,probe):
   v=bounded(val(a),20);return {'g':v>>16,'C':v&65535}
  return None
 
+CONTROL = {'PUSH': {'ELR':2,'EPSW':4,'LR':8,'EA':1},
+           'POP': {'EA':1,'LR':8,'PSW':4,'PC':2}}
+
 def encode(op,args,labels,pc,probe=False):
+ if op in CONTROL:
+  names=[x.upper() for x in args]
+  if any(x in CONTROL[op] for x in names):
+   if len(set(names))!=len(names) or any(x not in CONTROL[op] for x in names):
+    raise AsmError('invalid control register list')
+   bits=sum(CONTROL[op][x] for x in names)
+   return struct.pack('<H',(0xF0CE if op=='PUSH' else 0xF08E) | (bits<<8))
  op={'LD':'L'}.get(op,op);errors=[]
  for row in ASM_ROWS:
   if row['mnemonic']!=op:continue
@@ -86,9 +100,59 @@ def encode(op,args,labels,pc,probe=False):
   except AsmError as e:errors.append(str(e))
  raise AsmError(f'{op} {", ".join(args)}: '+('; '.join(dict.fromkeys(errors)) or 'unsupported operand form'))
 
+def layout(source):
+ # Small-model CCU8 data blocks live in simulated data space only.
+ lines=source.splitlines()
+ symbols={}
+ section=''
+ data=0x8000
+ init=[]
+ initialized=[]
+ for i,raw in enumerate(lines):
+  text=raw.split(';',1)[0].strip().upper()
+  if not text: continue
+  if text.startswith('RSEG ' ) or text.startswith('RSEG\t'):
+   section=text.split()[1]
+   continue
+  if section.startswith(('$$NVAR','$$NINIT')) and text!='END':
+   lines[i]=''
+   if text.endswith(':'):
+    name=text[:-1].strip()
+    if name in symbols: raise AsmError(f'line {i+1}: duplicate data label')
+    symbols[name]=data
+   elif text=='ALIGN': data+=data%2
+   elif text.startswith('DS') and section!='$$NINITTAB':
+    count=bounded(number(text[2:],symbols),16)
+    if section=='$$NINITVAR': initialized.extend(range(data,data+count))
+    data+=count
+    if data>0x8dfe: raise AsmError('data exceeds simulated RAM')
+   elif section=='$$NINITTAB' and text[:2] in ('DW','DB'):
+    size=2 if text[:2]=='DW' else 1
+    for part in text[2:].split(','):
+     init.extend(bounded(number(part,symbols),8*size,raw=True).to_bytes(size,'little'))
+   else: raise AsmError(f'line {i+1}: unsupported data directive {text}')
+ if len(init)!=len(initialized):raise AsmError('initializer size differs from allocated data')
+ entry=None
+ for name in ('_MAIN',):
+  if any(re.match(r'^\s*'+name+r'\s*:',line,re.I) for line in lines):
+   entry=name
+   break
+ if not entry:
+  public=[x.split()[1] for x in lines if re.match(r'^\s*public\s+\w+',x,re.I)]
+  if len(public)==1 and symbols: entry=public[0]
+ start=[]
+ for addr,byte in zip(initialized,init):
+  start.extend([f'mov r0,#{byte}',f'st r0,{addr}'])
+ if start: start.append('mov r0,#0')
+ if entry and symbols:
+  start.extend(['bl '+entry,'b $$LAB_EXIT'])
+  lines.append('$$LAB_EXIT:')
+ return start,lines,symbols
+
 def assemble(source):
  labels={};items=[];pc=0;skipped=[];trailer=False
- for line,raw in enumerate(source.splitlines(),1):
+ start,lines,labels=layout(source)
+ for line,raw in enumerate(start+lines,1-len(start)):
   s=raw.split(';',1)[0].strip()
   if not s:continue
   if re.match(r'(?i)^cseg\b',s):trailer=True;skipped.append((line,s));continue
@@ -101,7 +165,7 @@ def assemble(source):
    if k in labels:raise AsmError(f'line {line}: duplicate label {k}')
    labels[k]=pc;s=m[2].strip()
    if not s:continue
-  parts=s.split(None,1);op=parts[0].upper();args=[a.strip() for a in parts[1].split(',')] if len(parts)>1 else []
+  parts=s.split(None,1);op=parts[0].upper();args=[re.sub(r'(?i)^near\s+','',a.strip()) for a in parts[1].split(',')] if len(parts)>1 else []
   try:b=encode(op,args,labels,pc,True)
   except AsmError as e:raise AsmError(f'line {line}: {e}') from e
   items.append((line,pc,op,args,s,len(b)));pc+=len(b)
@@ -135,9 +199,18 @@ KEYS = {name: (1 << col, 128 >> row)
         for row, names in enumerate(KEY_GRID)
         for col, name in enumerate(names) if name != '.'}
 
+@lru_cache(maxsize=65536)
+def lookup(word):
+ for row in ROWS:
+  if word & int(row['word1_mask'],16) != int(row['word1_value'],16):continue
+  if row['mnemonic']=='EXTBW' and ((word>>8)&15)!=((word>>4)&15)+1:continue
+  return row
+ return None
+
 class CPU:
  def __init__(self,code=b''):
   self.code=code; self.r=[0]*16; self.mem=bytearray(65536); self.pc=0; self.sp=0x8dfe; self.c=self.z=self.s=self.ov=self.hc=0; self.steps=0; self.ea=0
+  self.lr=self.elr=self.epsw=self.mie=self.level=0
   self.held=set()
   self.latched=set()
   self.raw_ki=None
@@ -154,31 +227,71 @@ class CPU:
  def put(self,n,v,w=8):
   for i in range(w//8):self.r[n+i]=(v>>(8*i))&255
  def flags(self,v,w,chain=False): self.z=int(v==0 and (not chain or self.z)); self.s=(v>>(w-1))&1
+ def stack(self,size,value=None):
+  slot=max(2,size)
+  if value is None:
+   value=sum(self.mem[(self.sp+i)&65535]<<(8*i) for i in range(size))
+   self.sp=(self.sp+slot)&65535
+   return value
+  self.sp=(self.sp-slot)&65535
+  for i in range(size): self.mem[(self.sp+i)&65535]=(value>>(8*i))&255
  def step(self):
   p=self.pc
+  if p==len(self.code):raise RuntimeError("Program finished")
   if p+2>len(self.code): raise RuntimeError('End of code image')
   word=int.from_bytes(self.code[p:p+2],'little'); n=(word>>8)&15;m=(word>>4)&15; imm=word&255
-  for row in ROWS:
-   if word&int(row['word1_mask'],16)!=int(row['word1_value'],16):continue
-   op,a,b=row['mnemonic'],row['operand1'],row['operand2']
-   if op=='EXTBW' and n!=m+1:continue
-   break
-  else:raise RuntimeError(f'Unknown opcode {word:04X} at {p:04X}')
+  row=lookup(word)
+  if row is None: raise RuntimeError(f'Unknown opcode {word:04X} at {p:04X}')
+  op,a,b=row['mnemonic'],row['operand1'],row['operand2']
   size=int(row['length_bytes']); nextpc=p+size
   if nextpc>len(self.code):raise RuntimeError('Truncated instruction')
   w=16 if a=='ERn' else 8; mask=(1<<w)-1
   if op=='NOP':pass
+  elif op in CONTROL:
+   if a=='register_list':
+    if not n: raise RuntimeError('Empty control register list')
+    for reg,bit in CONTROL[op].items():
+     if not n&bit:continue
+     if op=='PUSH': self.stack(2,getattr(self,reg.lower()))
+     else:
+      value=self.stack(2)
+      if reg=='PC': nextpc=value&65534
+      elif reg=='PSW':
+       self.c,self.z,self.s,self.ov,self.mie,self.hc=[(value>>j)&1 for j in range(7,1,-1)]
+       self.level=value&3
+      else:setattr(self,reg.lower(),value)
+   else:
+    width={'Rn':8,'ERn':16,'XRn':32,'QRn':64}[a]
+    if op=='PUSH':self.stack(width//8,self.get(n,width))
+    else:self.put(n,self.stack(width//8),width)
+  elif op in ('B','BL'):
+   target=self.get(m,16) if a=='ERn' else (n<<16)|int.from_bytes(self.code[p+2:p+4],'little')
+   if target>65535:raise RuntimeError('Only the small code model is supported')
+   if op=='BL': self.lr=nextpc
+   nextpc=target&65534
+  elif op=='RT': nextpc=self.lr&65534
+  elif op=='ADD' and a=='SP':self.sp=(self.sp+signed(imm,8))&65535
+  elif op=='MOV' and b=='SP':self.put(n,self.sp,16)
+  elif op=='MOV' and a=='SP':self.sp=self.get(m,16)
+  elif op=='DIV':
+   divisor=self.r[m]
+   self.c=int(divisor==0)
+   if divisor:
+    quotient,remainder=divmod(self.get(n,16),divisor)
+    self.put(n,quotient,16)
+    self.put(m,remainder)
+    self.z=int(quotient==0)
   elif op=='EXTBW': self.put(m,signed(self.r[m],8),16);self.flags(self.get(m,16),16)
-  elif op in ('MOV','ADD','ADDC','AND','OR','XOR','SUB','CMP') and a in ('Rn','ERn') and b in ('Rm','ERm','#imm8','#imm7'):
-   x=self.get(n,w); y=self.get(m,w) if b in ('Rm','ERm') else (signed(imm&127,7)&mask if b=='#imm7' else imm); carry=self.c if op=='ADDC' else 0
+  elif op in ('MOV','ADD','ADDC','AND','OR','XOR','SUB','CMP','CMPC','SUBC') and a in ('Rn','ERn') and b in ('Rm','ERm','#imm8','#imm7'):
+   x=self.get(n,w); y=self.get(m,w) if b in ('Rm','ERm') else (signed(imm&127,7)&mask if b=='#imm7' else imm); carry=self.c if op in ('ADDC','CMPC','SUBC') else 0
    if op=='MOV':v=y
    elif op=='AND':v=x&y
    elif op=='OR':v=x|y
    elif op=='XOR':v=x^y
    else:
-    sub=op in ('SUB','CMP'); raw=x-y if sub else x+y+carry; v=raw&mask; self.c=int(raw<0 if sub else raw>mask); sign=1<<(w-1); self.ov=int(bool((x^y)&(x^v)&sign) if sub else bool(~(x^y)&(x^v)&sign)); h=(1<<(w-4))-1; self.hc=int((x&h)<(y&h) if sub else (x&h)+(y&h)+carry>h)
-   if op!='CMP':self.put(n,v,w)
-   self.flags(v,w,op=='ADDC')
+    sub=op in ('SUB','CMP','CMPC','SUBC'); raw=x-y-carry if sub else x+y+carry; v=raw&mask; self.c=int(raw<0 if sub else raw>mask); sign=1<<(w-1); self.ov=int(bool((x^y)&(x^v)&sign) if sub else bool(~(x^y)&(x^v)&sign)); h=(1<<(w-4))-1; self.hc=int((x&h)<(y&h)+carry if sub else (x&h)+(y&h)+carry>h)
+   if op not in ('CMP','CMPC'):self.put(n,v,w)
+   self.flags(v,w,op in ('ADDC','CMPC','SUBC'))
   elif op in ('SRL','SRLC','SRA','SLL','SLLC') and a=='Rn':
    k=(m&7) if b=='#width' else self.r[m]&7; x=self.r[n]
    if k:
@@ -287,7 +400,9 @@ class App:
   if self.job is not None:self.root.after_cancel(self.job);self.job=None
  def execute(self):
   try:
-   line=self.cpu.step();self.history.append(line);self.status.config(text=line);return True
+   line=self.cpu.step();self.history.append(line)
+   if not self.running:self.status.config(text=line)
+   return True
   except Exception as e:self.pause();self.status.config(text=str(e));return False
  def step(self):self.pause();self.execute();self.refresh()
  def run(self):
@@ -300,6 +415,7 @@ class App:
   for i in range(count):
    if self.cpu.pc in self.breakpoints and not(first and i==0):self.pause();self.status.config(text=f'Breakpoint at {self.cpu.pc:04X}');break
    if not self.execute():break
+  if self.running:self.status.config(text=self.history[-1])
   self.refresh()
   if self.running:self.job=self.root.after(40,self.tick)
  def rebuild(self):
@@ -385,6 +501,10 @@ if __name__=='__main__':
   for ko,ki in [(4,0x3f),(8,0xbf),(12,0x3f),(0,255)]:
    c.mem[0xf046]=ko
    assert c.scan()==ki
-  print('Demo, Pong, load/store and keyboard tests passed')
+  assert assemble('push lr\npop pc')[0]==bytes.fromhex('ce f8 8e f2')
+  c=CPU(assemble('bl f\nb done\nf: push lr\npush xr4\nbl g\npop xr4\npop pc\ng: mov r4,#1\nrt\ndone: nop')[0])
+  for _ in range(10):c.step()
+  assert c.sp==0x8dfe and c.pc==len(c.code) and c.r[4]==0
+  print('Demo, Pong, load/store, keyboard and stack tests passed')
  else:
   a=App();a.root.mainloop()

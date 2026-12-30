@@ -10,9 +10,9 @@ See pages 3–4 for memory and display details, 6–9 for byte mappings and 10�
 
 To print, select booklet mode on A5 paper, double-sided with left binding. Fold the 10 sheets in half for A6 pages.
 
-## Run the example
+## Run the Pong example
 
-Download and extract the repository or clone it. Keep the five files together. Use Python 3.10 or newer with Tkinter. No pip packages are required.
+Download and extract the repository or clone it. Keep the project files together. Use Python 3.10 or newer with Tkinter. No pip packages are required.
 
 On Windows, open a terminal in the project folder and run
 
@@ -56,3 +56,10 @@ FX_KO_LOW = saved;
 ```
 
 Hardware settling time and fx-991ES PLUS 2nd Edition compatibility have not been tested. The header uses the original small-model address assumptions.
+
+
+## Snake example
+
+Choose **Open ASM / C** and select [snek.asm](snek.asm). This creates and loads `snek.bin`. Set Batch to 4096 and press F5. Click the LCD to use the arrow keys. Hold a direction through the next move. AC exits the program. Release all and Reset before starting again.
+
+This build supports small-model calls, control-register lists, stack frames, CMPC, DIV and simple CCU8 NEAR data blocks. For data-bearing programs, the simulator allocates static data at 0x8000 and emits startup instructions for the initialization table and the entry call. It selects a defined _main or a single public function. This is a limited simulator convention, not a general linker or a physical calculator image.
