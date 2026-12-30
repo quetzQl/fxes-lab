@@ -2,6 +2,14 @@
 
 A Python simulator with a built-in two-pass assembler for nX-U8/100 programs. Inspect registers and memory, set breakpoints and watch writes to a simulated 96 × 32 display.
 
+## Resources
+
+[fxES+ Pocket Technical Reference](resources/fxES_A6_booklet.pdf) · A6 PDF, 40 pages
+
+See pages 3–4 for memory and display details, 6–9 for byte mappings and 10–39 for CPU architecture and opcodes. For the simulator’s current keyboard controls, see [Keyboard preview](#keyboard-preview) below.
+
+To print, select booklet mode on A5 paper, double-sided with left binding. Fold the 10 sheets in half for A6 pages.
+
 ## Run the example
 
 Download and extract the repository or clone it. Keep the five files together. Use Python 3.10 or newer with Tkinter. No pip packages are required.
