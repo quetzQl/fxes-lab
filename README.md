@@ -1,0 +1,33 @@
+# fxES Lab · U8 Lab v0.2
+
+A Python simulator with a built-in two-pass assembler for nX-U8/100 programs. Inspect registers and memory, set breakpoints and watch writes to a simulated 96 × 32 display.
+
+## Run the example
+
+Download and extract the repository or clone it. Keep the five files together. Use Python 3.10 or newer with Tkinter. No pip packages are required.
+
+On Windows, open a terminal in the project folder and run
+
+```sh
+py -3 emulator.py
+```
+
+On Linux or macOS, use `python3 emulator.py`. Select **Pong** and press **F5**. The simulator assembles `pong.asm` in memory and draws two paddles. This example demonstrates display writes and has no game controls.
+
+- **F8** pauses execution. **F7** steps one instruction.
+- Double-click a disassembly row to toggle a breakpoint. **F5** resumes.
+- Enter a hexadecimal address such as `F810` in the memory inspector to check display data.
+
+## Load your own program
+
+**Open BIN** loads a raw little-endian image at code address zero. **Open ASM / C** assembles a source file and overwrites the corresponding `.bin` beside it. C input requires CCU8 on PATH and runs `ccu8 /T c /Om filename.c`. The assembler skips the trailing CSEG startup section and cannot link external symbols.
+
+The assembler and simulator share `opcodes.csv`. The optional `fxes.h` header provides experimental pixel and raw keyboard macros for C programs.
+
+## Check the installation
+
+Run `python emulator.py --test` to check the display demo, the original Pong binary checksum, simulated Pong execution and a memory load/store round trip. The checksum applies to the unmodified example.
+
+## Limits
+
+The simulator implements part of the instruction set with flat data memory. It does not boot calculator firmware or emulate precise hardware timing. Keyboard input sets raw register values. Physical fx-991ES PLUS 2nd Edition compatibility remains unverified.
