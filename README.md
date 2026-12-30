@@ -26,6 +26,17 @@ On Linux or macOS, use `python3 emulator.py`. Select **Pong** and press **F5**. 
 - Double-click a disassembly row to toggle a breakpoint. **F5** resumes.
 - Enter a hexadecimal address such as `F810` in the memory inspector to check display data.
 
+## Start at a different PC
+
+Load a program first. Enter an even hexadecimal byte offset such as `0004`, `0x04` or `04h`. Assembly builds also accept labels such as `_snake_main`. Numeric offsets are relative to the start of the loaded code image.
+
+- **Set start PC** or Enter resets registers and data memory and pauses at the requested address. **Reset** reuses it until a new image loads.
+- **Start at selected row** does the same for the selected disassembly row.
+- **Jump only** pauses and changes PC while retaining registers, memory, history and the saved reset address.
+- **F5** runs from the current PC, stepping past a breakpoint at that PC once. **F7** steps once.
+
+You can start at any complete aligned word, even inside a longer instruction. The simulator does not relocate code or initialize skipped setup. Start Snake at 0000 for normal gameplay so the generated startup code initializes RAM and sets up its return address.
+
 ## Load your own program
 
 **Open BIN** loads a raw little-endian image at code address zero. **Open ASM / C** assembles a source file and overwrites the corresponding `.bin` beside it. C input requires CCU8 on PATH and runs `ccu8 /T c /Om filename.c`. The assembler skips the trailing CSEG startup section and cannot link external symbols.

@@ -335,12 +335,43 @@ def decode(code,p):
   if p+size>len(code):break
   return size, f"{row['mnemonic']} {row['operand1']} {row['operand2']}"
  return 2,'UNKNOWN / truncated'
+def parse_pc(text,code,listing=''):
+ """Return an even byte offset within this image, including alternate entry points."""
+ token=text.strip().upper()
+ if re.fullmatch(r'(?:0X[0-9A-F]+|[0-9A-F]+H?)',token):
+  pc=int(token.rstrip('H'),16)
+ else:
+  symbols=listing.partition('Symbols:\n')[2].split('\n\n',1)[0]
+  labels=dict(re.findall(r'^([\w.$]+) = ([0-9A-F]+)$',symbols,re.M))
+  if token not in labels:
+   raise ValueError('Enter a hexadecimal offset or an assembled label.')
+  pc=int(labels[token],16)
+ if pc%2:raise ValueError('PC must be even. Instructions start on word boundaries.')
+ if len(code)<2:raise ValueError('Load an image with at least one instruction first.')
+ if pc+2>len(code):
+  raise ValueError(f'PC outside image. Last complete word starts at {(len(code)-2)&~1:04X}.')
+ return pc
+
 class App:
  def __init__(self):
   self.root=tk.Tk();self.root.title('U8 Lab 0.2 | Development simulator');self.root.geometry('1140x860');self.cpu=CPU(demo());self.running=False;self.job=None;self.breakpoints=set();self.history=deque(maxlen=500);self.source=None
   bar=ttk.Frame(self.root,padding=6);bar.pack(fill='x')
   for name,fn in [('Open BIN',self.open),('Open ASM / C',self.build),('Demo',self.load_demo),('Pong',self.pong),('Step',self.step),('Run',self.run),('Pause',self.pause),('Reset',self.reset),('Export VRAM',self.export)]:ttk.Button(bar,text=name,command=fn).pack(side='left',padx=2)
   ttk.Label(bar,text='Batch').pack(side='left');self.speed=tk.IntVar(value=64);ttk.Spinbox(bar,from_=1,to=4096,textvariable=self.speed,width=6).pack(side='left')
+  self.start_pc=0
+  self.pc_text=tk.StringVar(value='0000')
+  self.pc_note=tk.StringVar(value='Reset PC: 0000')
+  self.symbol_listing=''
+  pcbar=ttk.Frame(self.root,padding=(8,0,8,4))
+  pcbar.pack(fill='x')
+  ttk.Label(pcbar,text='PC (hex or label)').pack(side='left')
+  field=ttk.Entry(pcbar,textvariable=self.pc_text,width=18)
+  field.pack(side='left',padx=6)
+  field.bind('<Return>',lambda e:self.set_pc())
+  ttk.Button(pcbar,text='Set start PC',command=self.set_pc).pack(side='left')
+  ttk.Button(pcbar,text='Jump only',command=lambda:self.set_pc(False)).pack(side='left',padx=5)
+  ttk.Button(pcbar,text='Start at selected row',command=self.selected_pc).pack(side='left')
+  ttk.Label(pcbar,textvariable=self.pc_note).pack(side='left',padx=12)
   pane=ttk.Panedwindow(self.root,orient='horizontal');pane.pack(fill='both',expand=True)
   left=ttk.Frame(pane,padding=8);right=ttk.Frame(pane,padding=8);pane.add(left,weight=1);pane.add(right,weight=1)
   self.screen=tk.Canvas(left,width=480,height=160,bg='#b8c5a1',highlightthickness=0);self.screen.pack();self.pixels=[self.screen.create_rectangle(x*5,y*5,x*5+5,y*5+5,fill='#b8c5a1',outline='') for y in range(32) for x in range(96)];self.last_pixels=None
@@ -372,6 +403,10 @@ class App:
   src=ttk.Frame(tabs);tabs.add(src,text='Assembly listing');self.listing=tk.Text(src,font=('Consolas',10),wrap='none');self.listing.pack(fill='both',expand=True)
   self.status=ttk.Label(self.root,wraplength=1000);self.status.pack(fill='x',padx=8,pady=6);self.root.bind('<F7>',lambda e:self.step());self.root.bind('<F5>',lambda e:self.run());self.root.bind('<F8>',lambda e:self.pause());self.rebuild();self.refresh()
  def load(self,code,label,listing=''):
+  self.start_pc=0
+  self.symbol_listing=listing
+  self.pc_text.set('0000')
+  self.pc_note.set('Reset PC: 0000')
   self.pause();self.cpu=CPU(code);self.breakpoints.clear();self.history.clear();self.listing.delete('1.0','end');self.listing.insert('1.0',listing);self.rebuild();self.status.config(text=label);self.refresh()
  def open(self):
   f=filedialog.askopenfilename(filetypes=[('Binary','*.bin'),('All files','*')]);
@@ -394,7 +429,37 @@ class App:
    self.load(code,'Pong display example',listing)
   except (OSError, ValueError) as err:
    messagebox.showerror('Pong build failed',str(err))
- def reset(self):self.pause();self.cpu=CPU(self.cpu.code);self.history.clear();self.refresh()
+ def selected_pc(self):
+  selection=self.tree.selection()
+  if not selection:
+   self.status.config(text='Select an instruction in Disassembly first.')
+   return
+  self.pc_text.set(f'{int(selection[0]):04X}')
+  self.set_pc()
+ def set_pc(self,remember=True):
+  self.pause()
+  try:target=parse_pc(self.pc_text.get(),self.cpu.code,self.symbol_listing)
+  except ValueError as err:
+   messagebox.showerror('Invalid PC',str(err))
+   return
+  self.pc_text.set(f'{target:04X}')
+  if remember:
+   self.start_pc=target
+   self.pc_note.set(f'Reset PC: {target:04X}')
+   self.reset()
+  else:
+   self.history.append(f'Jump {self.cpu.pc:04X} -> {target:04X}')
+   self.cpu.pc=target
+   self.status.config(text=f'Paused at {target:04X}. Registers and memory preserved.')
+   self.refresh()
+ def reset(self):
+  self.pause()
+  self.cpu=CPU(self.cpu.code)
+  self.cpu.pc=self.start_pc
+  self.pc_text.set(f'{self.start_pc:04X}')
+  self.history.clear()
+  self.status.config(text=f'Reset to {self.start_pc:04X}. F5 runs, F7 steps.')
+  self.refresh()
  def pause(self):
   self.running=False
   if self.job is not None:self.root.after_cancel(self.job);self.job=None
@@ -482,6 +547,12 @@ class App:
    a=int(self.addr.get(),16)&65535;self.dump.config(text='\n'.join(f'{(a+i)&65535:04X}: '+' '.join(f'{c.mem[(a+i+j)&65535]:02X}' for j in range(16)) for i in range(0,128,16)))
   except ValueError:self.dump.config(text='Invalid address')
   if self.oldpc is not None and self.tree.exists(str(self.oldpc)):self.tree.item(str(self.oldpc),tags=('bp',) if self.oldpc in self.breakpoints else ())
+  # A manually chosen entry can lie inside a linear sweep's two-word instruction.
+  if 0<=c.pc<=len(c.code)-2 and not self.tree.exists(str(c.pc)):
+   from bisect import bisect_left
+   idx=bisect_left(list(map(int,self.tree.get_children())),c.pc)
+   size,op=decode(c.code,c.pc)
+   self.tree.insert('',idx,iid=str(c.pc),values=(f'{c.pc:04X}',c.code[c.pc:c.pc+size].hex(' ').upper(),op))
   if self.tree.exists(str(c.pc)):self.tree.item(str(c.pc),tags=('pc',));self.tree.see(str(c.pc))
   self.oldpc=c.pc;self.trace.delete('1.0','end');self.trace.insert('1.0','\n'.join(self.history));self.trace.see('end')
 if __name__=='__main__':
@@ -505,6 +576,16 @@ if __name__=='__main__':
   c=CPU(assemble('bl f\nb done\nf: push lr\npush xr4\nbl g\npop xr4\npop pc\ng: mov r4,#1\nrt\ndone: nop')[0])
   for _ in range(10):c.step()
   assert c.sp==0x8dfe and c.pc==len(c.code) and c.r[4]==0
-  print('Demo, Pong, load/store, keyboard and stack tests passed')
+  code,listing=assemble('mov r0,#1\nentry: mov r1,#42\nnop')
+  for token in ('2','0002','0x02','2h','entry'):
+   c=CPU(code)
+   c.pc=parse_pc(token,code,listing)
+   c.step()
+   assert (c.pc,c.r[0],c.r[1])==(4,0,42)
+  for token in ('1','6','-2','missing',''):
+   try:parse_pc(token,code,listing)
+   except ValueError:pass
+   else:raise AssertionError(token)
+  print('Demo, Pong, load/store, keyboard, stack and PC tests passed')
  else:
   a=App();a.root.mainloop()
