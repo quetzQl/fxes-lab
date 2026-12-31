@@ -1,15 +1,16 @@
 import tkinter as tk
 from tkinter import filedialog, messagebox, ttk, simpledialog
 from collections import deque
+from bisect import bisect_left
 import subprocess
 import re, struct, hashlib
-from functools import lru_cache
 from pathlib import Path
-import csv, sys
-ROOT=Path(__file__).parent
-ROWS=list(csv.DictReader(open(ROOT/'opcodes.csv',encoding='utf-8-sig')))
-# Integrated two-pass assembler uses the original opcode order.
-ASM_ROWS = ROWS.copy()
+from calculator import CalculatorFace
+from keypad import KEYS, MACRO_FILE, load_macros, parse_macro, save_macros
+import sys
+from time import perf_counter
+from disassembler import (ASM_ROWS, CONTROL, ROOT, assembly_lines, decode,
+                          instruction_offsets, instruction, looks_like_rom, lookup, signed)
 
 class AsmError(ValueError): pass
 
@@ -44,12 +45,22 @@ def match(t,a,labels,pc,probe):
  if t=='[ERm]':
   m=re.fullmatch(r'\[(ER\d+|BP|FP)\]',a);return match('ERm',m[1],labels,pc,probe) if m else None
  if t.startswith('Disp'):
+  # Disambiguate compact exported offsets without changing existing CCU8 builds.
+  if a.startswith('SHORT '):
+   if not t.startswith('Disp6'):return None
+   a=a[6:].strip()
   m=re.fullmatch(r'(.+)\[(ER\d+|BP|FP)\]',a)
   if not m:return None
   if t=='Disp16[ERm]':
    r=match('ERm',m[2],labels,pc,probe);return dict(r,D=bounded(val(m[1]),16,raw=True)) if r is not None else None
   if m[2]!=t[t.index('[')+1:-1]:return None
   return {'D':bounded(val(m[1]),6,signed=True)}
+ if t in ('Rn.bit_offset','Dbitadr'):
+  base,dot,bit=a.rpartition('.')
+  if not dot or not bit.isdigit():return None
+  fields=match('Rn' if t=='Rn.bit_offset' else 'Dadr',base,labels,pc,probe)
+  if fields is not None:return dict(fields,b=bounded(int(bit),3))
+  return None
  if t=='Radr':
   if a.startswith(('#','[')):return None
   d=0 if probe else val(a)-pc-2
@@ -61,10 +72,12 @@ def match(t,a,labels,pc,probe):
   v=bounded(val(a),20);return {'g':v>>16,'C':v&65535}
  return None
 
-CONTROL = {'PUSH': {'ELR':2,'EPSW':4,'LR':8,'EA':1},
-           'POP': {'EA':1,'LR':8,'PSW':4,'PC':2}}
-
 def encode(op,args,labels,pc,probe=False):
+ if op in ('DB','DW'):
+  if not args:raise AsmError(op+' requires data')
+  width=1 if op=='DB' else 2
+  if probe:return bytes(len(args)*width)
+  return b''.join(bounded(number(a,labels),width*8,raw=True).to_bytes(width,'little') for a in args)
  if op in CONTROL:
   names=[x.upper() for x in args]
   if any(x in CONTROL[op] for x in names):
@@ -181,37 +194,20 @@ def assemble(source):
 def pong_image():
     return assemble((ROOT / 'pong.asm').read_text(encoding='utf-8-sig'))
 
-# Decode more specific patterns first.
-ROWS.sort(key=lambda r:int(r['word1_mask'],16).bit_count(),reverse=True)
-def signed(x,n): return x-(1<<n) if x&(1<<(n-1)) else x
-# ES/ES+ matrix, https://casiocalc.wikidot.com/keyboard
-KEY_GRID = (
-    ('SHIFT', 'ALPHA', 'UP', 'RIGHT', 'MODE', '.', '.'),
-    ('CALC', 'INTEGRAL', 'LEFT', 'DOWN', 'RECIP', 'LOGBASE', '.'),
-    ('FRAC', 'SQRT', 'SQUARE', 'POWER', 'LOG', 'LN', '.'),
-    ('NEG', 'DMS', 'HYP', 'SIN', 'COS', 'TAN', '0'),
-    ('RCL', 'ENG', 'LPAREN', 'RPAREN', 'SD', 'MPLUS', 'DOT'),
-    ('7', '8', '9', 'DEL', 'AC', '.', 'EXP'),
-    ('4', '5', '6', 'MUL', 'DIV', '.', 'ANS'),
-    ('1', '2', '3', 'PLUS', 'MINUS', '.', 'EQ'),
-)
-KEYS = {name: (1 << col, 128 >> row)
-        for row, names in enumerate(KEY_GRID)
-        for col, name in enumerate(names) if name != '.'}
+# Branch conditions in opcode order, indexed by the four live flag bits.
+def _conditions(c, z, s, ov):
+ return (not c, c, not c and not z, z or c, not (s^ov), s^ov,
+         not ((s^ov) or z), (s^ov) or z, not z, z, not ov, ov, not s, s, True)
 
-@lru_cache(maxsize=65536)
-def lookup(word):
- for row in ROWS:
-  if word & int(row['word1_mask'],16) != int(row['word1_value'],16):continue
-  if row['mnemonic']=='EXTBW' and ((word>>8)&15)!=((word>>4)&15)+1:continue
-  return row
- return None
+BRANCHES=tuple(_conditions(f&1, (f>>1)&1, (f>>2)&1, (f>>3)&1) for f in range(16))
+WIDTHS={'Rn':8,'ERn':16,'XRn':32,'QRn':64}
 
 class CPU:
  def __init__(self,code=b'',rom=False):
   self.code=code; self.r=[0]*16; self.mem=bytearray(65536); self.pc=0; self.sp=0x8dfe; self.c=self.z=self.s=self.ov=self.hc=0; self.steps=0; self.ea=0
   self.lr=self.elr=self.epsw=self.mie=self.level=0
   self.rom=rom
+  self._decoded={}
   self.dsr=0
   self.prefix=None
   if rom:
@@ -221,15 +217,34 @@ class CPU:
    size=min(0x8000,len(code))
    self.mem[:size]=code[:size]
   self.key_queue=deque()
+  self.active_key=None
+  self.raw_gap=False
   self.key_ticks=0
   self.standby=False
   self.held=set()
   self.latched=set()
   self.raw_ki=None
   self.scan()
+ def clear_keys(self):
+  self.key_queue.clear()
+  self.active_key=None
+  self.raw_gap=False
+  self.key_ticks=0
+  self.held.clear()
+  self.latched.clear()
+  self.raw_ki=None
+  self.mem[0xf041]=0
+  self.scan()
+ def queue_macro(self,text):
+  # Validate the entire sequence before changing pending input or raw KI.
+  keys=parse_macro(text)
+  if self.raw_ki is not None:self.clear_keys()
+  self.key_queue.extend(keys)
  def scan(self):
   value=255
-  for key in self.held | self.latched:
+  down=self.held | self.latched
+  if self.active_key:down.add(self.active_key)
+  for key in down:
    col,row=KEYS[key]
    if self.mem[0xF046] & col:
     value &= ~row
@@ -241,15 +256,34 @@ class CPU:
   self.standby=False
   if self.key_ticks:
    self.key_ticks-=1
-   if self.key_ticks==20:self.latched.clear()
+   if self.key_ticks==20:self.active_key=None
   if not self.key_ticks and self.key_queue:
-   self.latched={self.key_queue.popleft()}
-   self.key_ticks=44
+   # Boot and calculation also enter standby. Wait for a keypad wake.
+   col,row=KEYS[self.key_queue[0]]
+   if self.mem[0xf042]&row and self.mem[0xf046]&col:
+    self.active_key=self.key_queue.popleft()
+    self.key_ticks=44
   if self.mem[0xf042] & ~self.scan():self.mem[0xf014]|=2
 
- def get(self,n,w=8): return sum(self.r[n+i]<<(8*i) for i in range(w//8))
+ def poll_key(self):
+  # Raw programs have no standby clock. Inject just this read, even if
+  # it is the final instruction, then leave a key-up read between taps.
+  if self.raw_gap:
+   self.raw_gap=False
+  elif self.key_queue and self.mem[0xf046]&KEYS[self.key_queue[0]][0]:
+   self.active_key=self.key_queue.popleft()
+   self.raw_gap=True
+ def get(self,n,w=8):
+  r=self.r
+  if w==8:return r[n]
+  if w==16:return r[n] | (r[n+1]<<8)
+  return int.from_bytes(r[n:n+w//8],'little')
  def put(self,n,v,w=8):
-  for i in range(w//8):self.r[n+i]=(v>>(8*i))&255
+  self.r[n]=v&255
+  if w==8:return
+  self.r[n+1]=(v>>8)&255
+  if w>16:
+   for i in range(2,w//8):self.r[n+i]=(v>>(8*i))&255
  def flags(self,v,w,chain=False): self.z=int(v==0 and (not chain or self.z)); self.s=(v>>(w-1))&1
  def stack(self,size,value=None):
   slot=max(2,size)
@@ -259,23 +293,121 @@ class CPU:
    return value
   self.sp=(self.sp-slot)&65535
   for i in range(size): self.mem[(self.sp+i)&65535]=(value>>(8*i))&255
+ def _decode(self,p):
+  # Cache only static operands and trace text. Register values, indirect
+  # targets, segment prefixes and keyboard state must be read at execution.
+  code=self.code
+  if p<0:raise RuntimeError('PC below image')
+  if p==len(code):raise RuntimeError('Program finished')
+  if p+2>len(code):raise RuntimeError('End of code image')
+  word,=struct.unpack_from('<H',code,p)
+  row=lookup(word)
+  if row is None:raise RuntimeError(f'Unknown opcode {word:04X} at {p:04X}')
+  op,a,b=row['mnemonic'],row['operand1'],row['operand2']
+  size=int(row['length_bytes'])
+  nextpc=p+size
+  if nextpc>len(code):raise RuntimeError('Truncated instruction')
+  n=(word>>8)&15
+  m=(word>>4)&15
+  imm=word&255
+  ext=struct.unpack_from('<H',code,p+2)[0] if size==4 else 0
+  ins=instruction(word,ext,p,self.rom)
+  line=f'{p:04X}: {word:04X}  {ins.text}'
+  seg=p&0xf0000
+  if self.rom and op not in ('B','BL','RT','POP'):nextpc=seg|(nextpc&65535)
+  w=WIDTHS.get(a,8)
+  mask=(1<<w)-1
+  kind=op
+  if a=='Radr':
+   kind='branch'
+   ext=ins.target
+  elif op in ('MOV','ADD','ADDC','AND','OR','XOR','SUB','CMP','CMPC','SUBC') and a in ('Rn','ERn') and b in ('Rm','ERm','#imm8','#imm7'):
+   kind='alu'
+   if b=='#imm7':imm=signed(imm&127,7)&mask
+  elif op in ('L','LD','ST') and a in WIDTHS:
+   kind='memory'
+   if b in ('Disp6[BP]','Disp6[FP]'):
+    m=12 if b=='Disp6[BP]' else 14
+    ext=signed(imm&63,6)
+    b='Disp16[ERm]'
+  decoded=(kind,op,a,b,n,m,imm,ext,w,mask,nextpc,seg,line)
+  if isinstance(code,bytes):self._decoded[p]=decoded
+  return decoded
  def step(self):
   if self.standby:self.wake()
   p=self.pc
-  if p<0:raise RuntimeError('PC below image')
-  if p==len(self.code):raise RuntimeError("Program finished")
-  if p+2>len(self.code): raise RuntimeError('End of code image')
-  word=int.from_bytes(self.code[p:p+2],'little'); n=(word>>8)&15;m=(word>>4)&15; imm=word&255
-  row=lookup(word)
-  if row is None: raise RuntimeError(f'Unknown opcode {word:04X} at {p:04X}')
-  op,a,b=row['mnemonic'],row['operand1'],row['operand2']
-  size=int(row['length_bytes']); nextpc=p+size
-  if nextpc>len(self.code):raise RuntimeError('Truncated instruction')
-  w=16 if a=='ERn' else 8; mask=(1<<w)-1
-  seg=p&0xf0000
-  data_segment=self.prefix or 0
-  ext=int.from_bytes(self.code[p+2:p+4],'little') if size==4 else 0
-  if op=='DSR_PREFIX':
+  decoded=self._decoded.get(p)
+  if decoded is None:decoded=self._decode(p)
+  kind,op,a,b,n,m,imm,ext,w,mask,nextpc,seg,line=decoded
+  r=self.r
+  if kind=='branch':
+   if BRANCHES[self.c | self.z<<1 | self.s<<2 | self.ov<<3][n]:nextpc=ext
+  elif kind=='alu':
+   if w==8:
+    x=r[n]
+    y=r[m] if b=='Rm' else imm
+   else:
+    x=r[n] | (r[n+1]<<8)
+    y=r[m] | (r[m+1]<<8) if b=='ERm' else imm
+   if op=='MOV':v=y
+   elif op=='AND':v=x&y
+   elif op=='OR':v=x|y
+   elif op=='XOR':v=x^y
+   else:
+    carry=self.c if op in ('ADDC','CMPC','SUBC') else 0
+    sub=op in ('SUB','CMP','CMPC','SUBC')
+    raw=x-y-carry if sub else x+y+carry
+    v=raw&mask
+    self.c=int(raw<0 if sub else raw>mask)
+    self.ov=(((x^y) if sub else ~(x^y)) & (x^v))>>(w-1)&1
+    h=mask>>4
+    self.hc=int((x&h)<(y&h)+carry if sub else (x&h)+(y&h)+carry>h)
+   if op not in ('CMP','CMPC'):
+    r[n]=v&255
+    if w==16:r[n+1]=v>>8
+   self.z=int(v==0 and (op not in ('ADDC','CMPC','SUBC') or self.z))
+   self.s=v>>(w-1)
+  elif kind=='memory':
+   mem=self.mem
+   if b=='[ERm]':addr=r[m] | (r[m+1]<<8)
+   elif b=='Dadr':addr=ext
+   elif b=='Disp16[ERm]':addr=((r[m] | (r[m+1]<<8))+ext)&65535
+   elif b in ('[EA]','[EA+]'):addr=self.ea
+   else:raise RuntimeError('Unsupported memory addressing '+b)
+   count=w//8
+   if self.prefix:
+    full=(self.prefix<<16)|addr
+    if not self.rom or full+count>len(self.code):raise RuntimeError(f'Unmapped data at {full:06X} from PC {p:05X}')
+    if op=='ST':raise RuntimeError(f'Write to ROM at {full:06X}')
+    v=int.from_bytes(self.code[full:full+count],'little')
+    self.put(n,v,w);self.flags(v,w)
+   elif op=='ST':
+    if not (self.rom and addr<0x8000):
+     mem[addr]=r[n]
+     if count==2:mem[(addr+1)&65535]=r[n+1]
+     elif count>2:
+      for i in range(1,count):mem[(addr+i)&65535]=r[n+i]
+     if addr<=0xf046<addr+count or addr<=0xf040<addr+count:self.scan()
+   else:
+    if addr<=0xf040<addr+count:
+     if not self.rom:self.poll_key()
+     self.scan()
+    v=mem[addr]
+    r[n]=v
+    if count==2:
+     r[n+1]=mem[(addr+1)&65535]
+     v|=r[n+1]<<8
+    elif count>2:
+     for i in range(1,count):
+      r[n+i]=mem[(addr+i)&65535]
+      v|=r[n+i]<<(8*i)
+    self.z=int(v==0)
+    self.s=v>>(w-1)
+    if not self.rom and self.active_key:
+     self.active_key=None
+     self.scan()
+   if b=='[EA+]':self.ea=(self.ea+count)&65535
+  elif op=='DSR_PREFIX':
    if a=='Rd':self.dsr=self.r[m]
    elif a=='#imm8':self.dsr=imm
    self.prefix=self.dsr
@@ -335,7 +467,7 @@ class CPU:
        self.level=value&3
       else:setattr(self,reg.lower(),value)
    else:
-    width={'Rn':8,'ERn':16,'XRn':32,'QRn':64}[a]
+    width=w
     if op=='PUSH':self.stack(width//8,self.get(n,width))
     else:self.put(n,self.stack(width//8),width)
   elif op in ('B','BL'):
@@ -356,16 +488,6 @@ class CPU:
     self.put(m,remainder)
     self.z=int(quotient==0)
   elif op=='EXTBW': self.put(m,signed(self.r[m],8),16);self.flags(self.get(m,16),16)
-  elif op in ('MOV','ADD','ADDC','AND','OR','XOR','SUB','CMP','CMPC','SUBC') and a in ('Rn','ERn') and b in ('Rm','ERm','#imm8','#imm7'):
-   x=self.get(n,w); y=self.get(m,w) if b in ('Rm','ERm') else (signed(imm&127,7)&mask if b=='#imm7' else imm); carry=self.c if op in ('ADDC','CMPC','SUBC') else 0
-   if op=='MOV':v=y
-   elif op=='AND':v=x&y
-   elif op=='OR':v=x|y
-   elif op=='XOR':v=x^y
-   else:
-    sub=op in ('SUB','CMP','CMPC','SUBC'); raw=x-y-carry if sub else x+y+carry; v=raw&mask; self.c=int(raw<0 if sub else raw>mask); sign=1<<(w-1); self.ov=int(bool((x^y)&(x^v)&sign) if sub else bool(~(x^y)&(x^v)&sign)); h=(1<<(w-4))-1; self.hc=int((x&h)<(y&h)+carry if sub else (x&h)+(y&h)+carry>h)
-   if op not in ('CMP','CMPC'):self.put(n,v,w)
-   self.flags(v,w,op in ('ADDC','CMPC','SUBC'))
   elif op in ('SRL','SRLC','SRA','SLL','SLLC') and a=='Rn':
    k=(m&7) if b=='#width' else self.r[m]&7; x=self.r[n]
    if k:
@@ -376,60 +498,18 @@ class CPU:
      if op=='SLLC':v|=self.r[(n-1)%16]>>(8-k)
     else:self.c=(x>>(k-1))&1;v=x>>k
     self.put(n,v)
-  elif op in ('L','LD','ST') and a in ('Rn','ERn','XRn','QRn'):
-   w={'Rn':8,'ERn':16,'XRn':32,'QRn':64}[a]
-   ext=int.from_bytes(self.code[p+2:p+4],'little')
-   if b=='[ERm]':addr=self.get(m&14,16)
-   elif b=='Dadr':addr=ext
-   elif b=='Disp16[ERm]':addr=self.get(m&14,16)+ext
-   elif b in ('[EA]','[EA+]'):addr=self.ea
-   elif b in ('Disp6[BP]','Disp6[FP]'):addr=self.get(12 if b=='Disp6[BP]' else 14,16)+signed(imm&63,6)
-   else:raise RuntimeError('Unsupported memory addressing '+b)
-   addr &= 65535
-   if data_segment:
-    full=(data_segment<<16)|addr
-    if not self.rom or full+w//8>len(self.code):raise RuntimeError(f'Unmapped data at {full:06X} from PC {p:05X}')
-    if op=='ST':raise RuntimeError(f'Write to ROM at {full:06X}')
-    v=int.from_bytes(self.code[full:full+w//8],'little')
-    self.put(n,v,w);self.flags(v,w)
-   elif op=='ST' and not (self.rom and addr<0x8000):
-    for i in range(w//8):self.mem[(addr+i)&65535]=(self.get(n,w)>>(8*i))&255
-    self.scan()
-   elif op=='L':
-    self.scan()
-    v=sum(self.mem[(addr+i)&65535]<<(8*i) for i in range(w//8));self.put(n,v,w);self.flags(v,w)
-   if b=='[EA+]':self.ea=(self.ea+w//8)&65535
-  elif word>>12==12 and n<15:
-   c,z,s,o=self.c,self.z,self.s,self.ov; cond=[not c,c,not c and not z,z or c,not(s^o),s^o,not((s^o) or z),(s^o) or z,not z,z,not o,o,not s,s,True][n]
-   if cond:nextpc+=signed(imm,8)*2
-  else:raise RuntimeError(f'Unimplemented {op} {a},{b} ({word:04X}) at {p:04X}')
+  else:raise RuntimeError('Unimplemented instruction at '+line)
   if self.rom and self.mem[0xf009]==2:
    self.mem[0xf009]=0
    self.standby=True
   if op!='DSR_PREFIX': self.prefix=None
-  if self.rom and op not in ('B','BL','RT','POP'):nextpc=seg|(nextpc&65535)
   self.pc=nextpc
   self.steps+=1
-  args=f'{nextpc:05X}' if op in ('B','BL') else f'{a} {b}'
-  return f'{p:04X}: {word:04X}  {op} {args}'
+  if op in ('B','BL') and a=='ERn':return f'{line} -> {nextpc:05X}'
+  return line
 def demo():
  # MOV ER2,#0; MOV R2,#00; MOV R3,#F8; MOV R0,#FF; ST R0,[ER2]; ADD ER2,#16; BAL back to store
  return b''.join(x.to_bytes(2,'little') for x in [0xE200,0x0200,0x03F8,0x00FF,0x9021,0xE290,0xCEFD])
-def decode(code,p):
- word=int.from_bytes(code[p:p+2],'little')
- row=lookup(word)
- if row and p+int(row['length_bytes'])<=len(code):
-  if row['operand1']=='Cadr':
-   target=(((word>>8)&15)<<16)|int.from_bytes(code[p+2:p+4],'little')
-   return 4, f"{row['mnemonic']} {target&~1:05X}"
-  return int(row['length_bytes']), f"{row['mnemonic']} {row['operand1']} {row['operand2']}"
- return 2,'UNKNOWN / truncated'
-
-def looks_like_rom(code):
- if len(code) not in (65536,131072):return False
- sp,pc=struct.unpack_from('<HH',code)
- return 0x8000<=sp<=0x8e00 and 6<=pc<len(code)-1 and pc%2==0
-
 def parse_pc(text,code,listing=''):
  """Return an even byte offset within this image, including alternate entry points."""
  token=text.strip().upper()
@@ -447,12 +527,245 @@ def parse_pc(text,code,listing=''):
   raise ValueError(f'PC outside image. Last complete word starts at {(len(code)-2)&~1:04X}.')
  return pc
 
+class MacroPanel(ttk.Frame):
+    def __init__(self, tabs, send, stop):
+        super().__init__(tabs, padding=14)
+        self.send = send
+        self.tabs = tabs
+        tabs.add(self, text='Input macros  F6')
+        ttk.Label(self, text='Key sequence', font='TkHeadingFont').pack(anchor='w')
+        ttk.Label(self, text='Type or paste calculator keys. Press Enter to send and run.').pack(anchor='w', pady=4)
+        self.entry = ttk.Entry(self, font='TkFixedFont')
+        self.entry.pack(fill='x', ipady=5)
+        self.entry.bind('<Return>', self.play)
+        self.entry.bind('<KP_Enter>', self.play)
+        controls = ttk.Frame(self)
+        controls.pack(fill='x', pady=(8, 4))
+        ttk.Button(controls, text='Send & run', command=self.play).pack(side='left')
+        ttk.Button(controls, text='Stop input', command=stop).pack(side='left', padx=6)
+        self.progress = ttk.Label(controls)
+        self.progress.pack(side='right')
+        ttk.Label(self, text='Try  12.5*4=     or     AC 11+22=     or     SHIFT SIN 1 ) =',
+                  font='TkFixedFont').pack(anchor='w', pady=6)
+        ttk.Separator(self).pack(fill='x', pady=12)
+        ttk.Label(self, text='Saved macros', font='TkHeadingFont').pack(anchor='w')
+        save_row = ttk.Frame(self)
+        save_row.pack(fill='x', pady=8)
+        ttk.Label(save_row, text='Name').pack(side='left')
+        self.name = ttk.Entry(save_row)
+        self.name.pack(side='left', fill='x', expand=True, padx=8)
+        self.name.bind('<Return>', self.save)
+        self.save_button = ttk.Button(save_row, text='Save macro', command=self.save)
+        self.save_button.pack(side='left')
+        self.hint = ttk.Label(self, text='Double-click a saved macro to run it.', wraplength=440)
+        self.hint.pack(anchor='w', pady=(0, 6))
+        box = ttk.Frame(self)
+        box.pack(fill='both', expand=True)
+        self.saved = ttk.Treeview(box, columns=('name', 'keys'), show='headings',
+                                  selectmode='browse', height=6)
+        self.saved.heading('name', text='Name', anchor='w')
+        self.saved.heading('keys', text='Sequence', anchor='w')
+        self.saved.column('name', width=130)
+        self.saved.column('keys', width=240)
+        scrollbar = ttk.Scrollbar(box, command=self.saved.yview)
+        self.saved.configure(yscrollcommand=scrollbar.set)
+        scrollbar.pack(side='right', fill='y')
+        self.saved.pack(fill='both', expand=True)
+        self.saved.bind('<Double-1>', lambda e: self.run_saved() if self.saved.identify_row(e.y) else None)
+        self.saved.bind('<Return>', self.run_saved)
+        actions = ttk.Frame(self)
+        actions.pack(fill='x', pady=8)
+        ttk.Button(actions, text='Run selected', command=self.run_saved).pack(side='left')
+        ttk.Button(actions, text='Edit', command=self.edit).pack(side='left', padx=6)
+        ttk.Button(actions, text='Delete', command=self.delete).pack(side='left')
+        ttk.Separator(self).pack(fill='x', pady=8)
+        ttk.Label(self, text='Use digits, +  -  *  /  ^  (  )  .  =  or keypad names such as AC, '
+                  'SHIFT, FRAC, RIGHT and ANS. Separate names with spaces. '
+                  'Each send appends to the queue. Stop input releases all keys.',
+                  wraplength=445, justify='left').pack(anchor='w')
+        self.macros = {}
+        try:
+            self.show_macros(load_macros())
+        except (ValueError, OSError) as exc:
+            self.save_button.state(['disabled'])
+            self.hint.config(text=f'Cannot read {MACRO_FILE}. Saving disabled. {exc}')
+
+    def focus_entry(self, event=None):
+        self.tabs.select(self)
+        self.entry.focus_set()
+        self.entry.selection_range(0, 'end')
+        return 'break'
+
+    def play(self, event=None):
+        self.send(self.entry.get())
+        self.focus_entry()
+        return 'break'
+
+    def show_macros(self, macros, selected=None):
+        self.macros = macros
+        self.saved.delete(*self.saved.get_children())
+        for name in sorted(macros, key=str.casefold):
+            row = self.saved.insert('', 'end', values=(name, macros[name]))
+            if name == selected:
+                self.saved.selection_set(row)
+                self.saved.see(row)
+
+    def selected(self):
+        rows = self.saved.selection()
+        if rows:
+            return self.saved.set(rows[0], 'name')
+        self.hint.config(text='Select a saved macro first.')
+
+    def run_saved(self, event=None):
+        name = self.selected()
+        if name:
+            self.send(self.macros[name])
+        return 'break'
+
+    def edit(self):
+        name = self.selected()
+        if name:
+            self.name.delete(0, 'end')
+            self.name.insert(0, name)
+            self.entry.delete(0, 'end')
+            self.entry.insert(0, self.macros[name])
+            self.focus_entry()
+
+    def save(self, event=None):
+        if self.save_button.instate(['disabled']):
+            return
+        name = self.name.get().strip()
+        text = self.entry.get().strip()
+        if not name:
+            self.name.focus_set()
+            self.hint.config(text='Enter a name to save this sequence.')
+            return
+        try:
+            parse_macro(text)
+        except ValueError as exc:
+            messagebox.showerror('Invalid sequence', str(exc))
+            return
+        if name in self.macros and not messagebox.askyesno('Replace macro', f'Replace "{name}"?'):
+            return
+        self.store({**self.macros, name: text}, name)
+
+    def delete(self):
+        name = self.selected()
+        if name and messagebox.askyesno('Delete macro', f'Delete "{name}"?'):
+            macros = self.macros.copy()
+            del macros[name]
+            self.store(macros)
+
+    def store(self, macros, selected=None):
+        try:
+            save_macros(macros)
+        except OSError as exc:
+            messagebox.showerror('Cannot save macros', str(exc))
+            return
+        self.show_macros(macros, selected)
+        self.hint.config(text='Saved locally. Double-click a macro to run it.' if selected else 'Macro deleted.')
+
+
+class CodeView(ttk.Treeview):
+    """Scroll over the full address index with just a small window of Tk rows."""
+
+    def __init__(self, parent, breakpoints):
+        super().__init__(parent, columns=('addr','bytes','op'), show='headings',
+                         selectmode='browse', style='Code.Treeview')
+        self.breakpoints = breakpoints
+        self.addresses = []
+        self.start = self.count = 0
+        self.visible = 30
+        self.scroll = ttk.Scrollbar(parent, command=self.scroll_to)
+        self.scroll.pack(side='right', fill='y')
+        self.configure(yscrollcommand=self.update_scroll)
+        self.bind('<Home>', lambda e: self.select_end(0))
+        self.bind('<End>', lambda e: self.select_end(-1))
+
+    def load(self, cpu):
+        self.code, self.rom = cpu.code, cpu.rom
+        self.addresses = list(instruction_offsets(self.code, self.rom))
+        self.current = cpu.pc
+        self.selected = None
+        self.delete(*self.get_children())
+        self.populate(bisect_left(self.addresses, cpu.pc) - self.visible//2)
+
+    def row_tags(self, pc):
+        if pc in self.breakpoints:
+            return ('both','bp','pc') if pc == self.current else ('bp',)
+        return ('pc',) if pc == self.current else ()
+
+    def populate(self, top):
+        total = len(self.addresses)
+        top = max(0, min(total-self.visible, top))
+        self.count = min(total, self.visible+96)
+        self.start = max(0, min(total-self.count, top-48))
+        if self.selection():
+            self.selected = self.selection()[0]
+        self.delete(*self.get_children())
+        for pc in self.addresses[self.start:self.start+self.count]:
+            size, text = decode(self.code, pc, self.rom)
+            values = (f'{pc:04X}', self.code[pc:pc+size].hex(' ').upper(), text)
+            self.insert('', 'end', iid=str(pc), values=values, tags=self.row_tags(pc))
+        if self.selected and self.exists(self.selected):
+            self.selection_set(self.selected)
+            self.focus(self.selected)
+        if self.count:
+            self.yview_moveto((top-self.start)/self.count)
+            # Tk only emits yscrollcommand if the local fractions changed.
+            # Two distant addresses can occupy the same position in a window.
+            self.scroll.set(top/total, min(1, (top+self.visible)/total))
+
+    def update_scroll(self, first, last):
+        total = len(self.addresses)
+        if not total or not self.count:
+            return
+        top = self.start + round(float(first)*self.count)
+        end = self.start + round(float(last)*self.count)
+        self.visible = max(1, end-top)
+        self.scroll.set(top/total, end/total)
+        # Recenter before a mouse wheel or Page Down reaches a window edge.
+        if ((self.start and top-self.start < 8) or
+                (self.start+self.count < total and self.start+self.count-end < 8)):
+            self.populate(top)
+
+    def scroll_to(self, action, value, *args):
+        if action == 'moveto':
+            self.populate(round(float(value)*len(self.addresses)))
+        else:
+            self.yview_scroll(int(value), *args)
+
+    def ensure(self, pc):
+        if self.exists(str(pc)) or not 0 <= pc < len(self.code):
+            return
+        index = bisect_left(self.addresses, pc)
+        # A computed jump may enter the second word of a long instruction.
+        if index == len(self.addresses) or self.addresses[index] != pc:
+            self.addresses.insert(index, pc)
+        self.populate(index-self.visible//2)
+
+    def select_end(self, index):
+        if self.addresses:
+            pc = self.addresses[index]
+            self.ensure(pc)
+            self.selection_set(str(pc))
+            self.focus(str(pc))
+            self.see(str(pc))
+        return 'break'
+
+
 class App:
  def __init__(self):
-  self.root=tk.Tk();self.root.title('U8 Lab 0.2 | Development simulator');self.root.geometry('1140x860');self.cpu=CPU(demo());self.running=False;self.job=None;self.breakpoints=set();self.history=deque(maxlen=500);self.source=None
+  self.root=tk.Tk();self.root.title('U8 Lab 0.2 | Development simulator');self.root.geometry(f'1140x{min(860,max(600,self.root.winfo_screenheight()-100))}');self.cpu=CPU(demo());self.running=False;self.job=None;self.breakpoints=set();self.history=deque(maxlen=500);self.source=None
   bar=ttk.Frame(self.root,padding=6);bar.pack(fill='x')
   for name,fn in [('Open BIN',self.open),('Open ASM / C',self.build),('Demo',self.load_demo),('Pong',self.pong),('Step',self.step),('Run',self.run),('Pause',self.pause),('Reset',self.reset),('Export VRAM',self.export)]:ttk.Button(bar,text=name,command=fn).pack(side='left',padx=2)
-  ttk.Label(bar,text='Batch').pack(side='left');self.speed=tk.IntVar(value=64);ttk.Spinbox(bar,from_=1,to=4096,textvariable=self.speed,width=6).pack(side='left')
+  self.full_speed=tk.BooleanVar(value=True)
+  self.speed=tk.IntVar(value=64)
+  self.batch=ttk.Spinbox(bar,from_=1,to=4096,textvariable=self.speed,width=6,state='disabled')
+  ttk.Checkbutton(bar,text='Full speed',variable=self.full_speed,
+                  command=lambda:self.batch.config(state='disabled' if self.full_speed.get() else 'normal')).pack(side='left',padx=4)
+  ttk.Label(bar,text='Batch').pack(side='left')
+  self.batch.pack(side='left')
   self.start_pc=0
   self.pc_text=tk.StringVar(value='0000')
   self.pc_note=tk.StringVar(value='Reset PC: 0000')
@@ -468,47 +781,139 @@ class App:
   ttk.Button(pcbar,text='Jump only',command=lambda:self.set_pc(False)).pack(side='left',padx=5)
   ttk.Button(pcbar,text='Start at selected row',command=self.selected_pc).pack(side='left')
   ttk.Label(pcbar,textvariable=self.pc_note).pack(side='left',padx=12)
-  pane=ttk.Panedwindow(self.root,orient='horizontal');pane.pack(fill='both',expand=True)
-  left=ttk.Frame(pane,padding=8);right=ttk.Frame(pane,padding=8);pane.add(left,weight=1);pane.add(right,weight=1)
-  self.screen=tk.Canvas(left,width=480,height=160,bg='#b8c5a1',highlightthickness=0);self.screen.pack();self.pixels=[self.screen.create_rectangle(x*5,y*5,x*5+5,y*5+5,fill='#b8c5a1',outline='') for y in range(32) for x in range(96)];self.last_pixels=None
-  self.reg=ttk.Label(left,font=('Consolas',11),justify='left');self.reg.pack(pady=8)
-  frame=ttk.Frame(left);frame.pack(fill='x');ttk.Label(frame,text='Memory (hex)').pack(side='left');self.addr=ttk.Entry(frame,width=8);self.addr.insert(0,'F800');self.addr.pack(side='left');ttk.Button(frame,text='Inspect',command=self.refresh).pack(side='left');ttk.Button(frame,text='Edit byte',command=self.edit).pack(side='left')
-  self.dump=ttk.Label(left,font=('Consolas',10),justify='left');self.dump.pack(anchor='w',pady=5)
-  controls=ttk.Frame(left); controls.pack(fill='x')
-  self.kistatus=ttk.Label(controls); self.kistatus.pack(side='left')
-  ttk.Button(controls,text='Raw KI',command=self.keys).pack(side='right')
-  ttk.Button(controls,text='Release all',command=self.release_all).pack(side='right')
-  self.hint=ttk.Label(left,text='Click to latch or release a key. Hold arrow keys while the display has focus.')
-  self.hint.pack()
-  pad=ttk.Frame(left); pad.pack()
-  self.buttons={}
-  for i,row in enumerate(KEY_GRID):
-   for j,key in enumerate(row):
-    if key=='.': continue
-    button=tk.Button(pad,text=key,width=8,padx=0,pady=0,command=lambda k=key:self.toggle(k))
-    button.grid(row=i,column=j,sticky='nsew')
-    self.buttons[key]=button
-  self.screen.bind('<Button-1>',lambda e:self.screen.focus_set())
+  pane=ttk.Panedwindow(self.root,orient='horizontal')
+  pane.pack(fill='both',expand=True)
+  left=ttk.Frame(pane,padding=(8,2))
+  right=ttk.Frame(pane,padding=(8,2))
+  pane.add(left,weight=1)
+  pane.add(right,weight=2)
+  self.screen=CalculatorFace(left,self.toggle,self.key_hint)
+  self.screen.pack(fill='both',expand=True)
   self.screen.bind('<KeyPress>',lambda e:self.arrow(e,True))
   self.screen.bind('<KeyRelease>',lambda e:self.arrow(e,False))
   self.screen.bind('<FocusOut>',self.blur)
+  self.reg=ttk.Label(right,font='TkFixedFont',justify='left')
+  self.reg.pack(anchor='w',pady=(4,6))
+  controls=ttk.Frame(right)
+  controls.pack(fill='x')
+  self.kistatus=ttk.Label(controls)
+  self.kistatus.pack(side='left')
+  ttk.Button(controls,text='Raw KI',command=self.keys).pack(side='right')
+  ttk.Button(controls,text='Release all',command=self.release_all).pack(side='right')
+  self.hint=ttk.Label(right)
+  self.hint.pack(anchor='w',pady=(3,8))
+  self.key_hint(None)
   tabs=ttk.Notebook(right);tabs.pack(fill='both',expand=True)
-  dis=ttk.Frame(tabs);tabs.add(dis,text='Disassembly');self.tree=ttk.Treeview(dis,columns=('addr','bytes','op'),show='headings',selectmode='browse');self.tree.pack(fill='both',expand=True)
-  for k,w in [('addr',70),('bytes',100),('op',220)]:self.tree.heading(k,text=k.upper());self.tree.column(k,width=w)
-  self.tree.tag_configure('bp',background='#ffd7d7');self.tree.tag_configure('pc',background='#d0e9ff');self.tree.bind('<Double-1>',lambda e:self.breakpoint());ttk.Button(dis,text='Toggle selected breakpoint',command=self.breakpoint).pack()
-  hist=ttk.Frame(tabs);tabs.add(hist,text='Execution history');self.trace=tk.Text(hist,font=('Consolas',10),wrap='none');self.trace.pack(fill='both',expand=True)
-  src=ttk.Frame(tabs);tabs.add(src,text='Assembly listing');self.listing=tk.Text(src,font=('Consolas',10),wrap='none');self.listing.pack(fill='both',expand=True)
+  self.tabs=tabs
+  self.disassembly_tab(tabs)
+  self.macros=MacroPanel(tabs,self.send_macro,self.release_all)
+  self.root.bind('<F6>',self.macros.focus_entry)
+  memory=ttk.Frame(tabs,padding=10)
+  tabs.add(memory,text='Memory')
+  self.memory=memory
+  frame=ttk.Frame(memory)
+  frame.pack(fill='x')
+  ttk.Label(frame,text='Memory (hex)').pack(side='left')
+  self.addr=ttk.Entry(frame,width=8)
+  self.addr.insert(0,'F800')
+  self.addr.pack(side='left',padx=6)
+  self.addr.bind('<Return>',lambda e:self.refresh())
+  ttk.Button(frame,text='Inspect',command=self.refresh).pack(side='left')
+  ttk.Button(frame,text='Edit byte',command=self.edit).pack(side='left')
+  self.dump=ttk.Label(memory,font='TkFixedFont',justify='left')
+  self.dump.pack(anchor='w',pady=12)
+  hist=ttk.Frame(tabs);tabs.add(hist,text='Execution history');self.trace=tk.Text(hist,font=('Consolas',10),width=68,wrap='none');self.trace.pack(fill='both',expand=True)
+  self.hist=hist
+  tabs.bind('<<NotebookTabChanged>>',lambda e:self.refresh())
+  src=ttk.Frame(tabs);tabs.add(src,text='Assembly listing');self.listing=tk.Text(src,font=('Consolas',10),width=68,wrap='none');self.listing.pack(fill='both',expand=True)
   self.status=ttk.Label(self.root,wraplength=1000);self.status.pack(fill='x',padx=8,pady=6);self.root.bind('<F7>',lambda e:self.step());self.root.bind('<F5>',lambda e:self.run());self.root.bind('<F8>',lambda e:self.pause());self.rebuild();self.refresh()
+ def disassembly_tab(self,tabs):
+  self.dis=ttk.Frame(tabs,padding=(6,6))
+  tabs.add(self.dis,text='Disassembly')
+  bar=ttk.Frame(self.dis)
+  bar.pack(fill='x',pady=(0,6))
+  ttk.Label(bar,text='Address').pack(side='left')
+  self.browse=ttk.Entry(bar,width=10)
+  self.browse.pack(side='left',padx=5)
+  self.browse.bind('<Return>',lambda e:self.go_to())
+  ttk.Button(bar,text='Go',width=5,command=self.go_to).pack(side='left')
+  ttk.Button(bar,text='Show PC',command=self.show_pc).pack(side='left',padx=4)
+  ttk.Button(bar,text='Export ASM…',command=self.export_asm).pack(side='right')
+  bottom=ttk.Frame(self.dis)
+  bottom.pack(side='bottom',fill='x',pady=(6,0))
+  self.follow=tk.BooleanVar(value=True)
+  ttk.Checkbutton(bottom,text='Follow PC',variable=self.follow,command=self.change_follow).pack(side='left')
+  ttk.Button(bottom,text='Toggle breakpoint',command=self.breakpoint).pack(side='right')
+  ttk.Style(self.root).configure('Code.Treeview',font='TkFixedFont')
+  self.tree=CodeView(self.dis,self.breakpoints)
+  self.tree.pack(fill='both',expand=True)
+  for k,name,w in [('addr','Address',78),('bytes','Bytes',114),('op','Instruction',255)]:
+   self.tree.heading(k,text=name,anchor='w')
+   self.tree.column(k,width=w,stretch=(k=='op'))
+  self.tree.tag_configure('both',background='#ffd7d7',foreground='#003f8f')
+  self.tree.tag_configure('bp',background='#ffd7d7')
+  self.tree.tag_configure('pc',background='#d0e9ff')
+  self.tree.bind('<Double-1>',lambda e:self.breakpoint() if self.tree.identify_row(e.y) else None)
+ def change_follow(self):
+  if self.follow.get():self.show_pc()
+ def go_to(self):
+  try:target=parse_pc(self.browse.get(),self.cpu.code,self.symbol_listing)
+  except ValueError as exc:
+   messagebox.showerror('Invalid address',str(exc))
+   return
+  self.follow.set(False)
+  self.reveal(target)
+ def show_pc(self):
+  self.follow.set(True)
+  self.reveal(self.cpu.pc)
+ def reveal(self,pc):
+  self.tree.ensure(pc)
+  if self.tree.exists(str(pc)):
+   self.browse.delete(0,'end')
+   self.browse.insert(0,f'{pc:04X}')
+   self.tree.selection_set(str(pc))
+   self.tree.focus(str(pc))
+   self.center_row(pc)
+ def center_row(self,pc):
+  self.tree.see(str(pc))
+  row=self.tree.bbox(str(pc))
+  if row:
+   self.tree.yview_scroll((row[1]-self.tree.winfo_height()//2)//row[3],'units')
+ def export_asm(self):
+  self.pause()
+  f=filedialog.asksaveasfilename(title='Export disassembly',defaultextension='.asm',
+          initialfile=Path(self.source or 'program').stem+'-disasm.asm',
+          filetypes=[('Assembly','*.asm'),('Text','*.txt')])
+  if not f:return
+  dest=Path(f)
+  try:
+   if dest.suffix.lower()=='.bin' or (self.source and dest.resolve()==Path(self.source).resolve()):
+    raise ValueError('Choose a new .asm file to keep the input intact.')
+   text='\n'.join(assembly_lines(self.cpu.code,self.cpu.rom))+'\n'
+   dest.write_text(text,encoding='utf-8')
+   self.status.config(text=f'Disassembly saved to {dest}')
+  except (OSError,ValueError) as exc:messagebox.showerror('Export failed',str(exc))
+ def send_macro(self,text):
+  try:self.cpu.queue_macro(text)
+  except ValueError as exc:
+   messagebox.showerror('Invalid sequence',str(exc))
+   return
+  self.run()
  def load(self,code,label,listing='',rom=False):
+  if not code:raise ValueError('Empty binary image')
   cpu=CPU(code,rom)
   self.pause()
+  self.source=label
+  self.tabs.select(self.dis)
+  self.follow.set(True)
+  self.browse.delete(0,'end')
   if rom!=self.cpu.rom:self.speed.set(4096 if rom else 64)
   self.cpu=cpu
   self.start_pc=cpu.pc
   self.symbol_listing=listing
   self.pc_text.set(f'{cpu.pc:04X}')
   self.pc_note.set(f'Reset PC: {cpu.pc:04X}')
-  self.hint.config(text='ROM mode: F5 to run. Click once per key. Timers and wake events are approximate.' if rom else 'Click to latch or release a key. Hold arrows with the LCD focused.')
+  self.key_hint(None)
   self.breakpoints.clear()
   self.history.clear()
   self.listing.delete('1.0','end')
@@ -516,15 +921,16 @@ class App:
   self.rebuild()
   self.status.config(text=f'{label}   PC {cpu.pc:04X}   SP {cpu.sp:04X}')
   self.refresh()
+  self.center_row(cpu.pc)
+ def confirm_rom(self,code):
+  return looks_like_rom(code) and messagebox.askyesno('ROM reset vectors detected','Use firmware reset vectors? Select No for a raw program at zero.')
  def open(self,rom=False):
   self.pause()
   f=filedialog.askopenfilename(filetypes=[('Binary','*.bin'),('All files','*')])
   if not f:return
   try:
    code=Path(f).read_bytes()
-   if not rom and looks_like_rom(code):
-    rom=messagebox.askyesno('ROM reset vectors detected','Use firmware reset vectors? Select No for a raw program at zero.')
-   self.load(code,f,rom=rom)
+   self.load(code,f,rom=rom or self.confirm_rom(code))
   except Exception as e:messagebox.showerror('Load failed',str(e))
  def build(self):
   f=filedialog.askopenfilename(filetypes=[('Assembly or C','*.asm *.c'),('All files','*')]);
@@ -532,7 +938,10 @@ class App:
   self.pause();p=Path(f)
   try:
    if p.suffix.lower()=='.c':subprocess.run(['ccu8','/T','c','/Om',p.name],cwd=p.parent,check=True,timeout=60);p=p.with_suffix('.asm')
-   code,listing=assemble(p.read_text(encoding='utf-8-sig'));p.with_suffix('.bin').write_bytes(code);self.load(code,str(p),listing)
+   code,listing=assemble(p.read_text(encoding='utf-8-sig'))
+   if not code:raise ValueError('No instructions or data to assemble')
+   p.with_suffix('.bin').write_bytes(code)
+   self.load(code,str(p),listing,rom=self.confirm_rom(code))
   except Exception as e:messagebox.showerror('Build failed',str(e))
  def load_demo(self):self.load(demo(),'Built-in demo')
  def pong(self):
@@ -555,6 +964,7 @@ class App:
   except ValueError as err:
    messagebox.showerror('Invalid PC',str(err))
    return
+  self.follow.set(True)
   self.pc_text.set(f'{target:04X}')
   if remember:
    self.start_pc=target
@@ -569,52 +979,98 @@ class App:
    self.refresh()
  def reset(self):
   self.pause()
-  self.cpu=CPU(self.cpu.code,self.cpu.rom)
+  self.follow.set(True)
+  old=self.cpu
+  self.cpu=CPU(old.code,old.rom)
+  # The image is unchanged, so the decoded operands remain valid.
+  self.cpu._decoded=old._decoded
   self.cpu.pc=self.start_pc
   self.pc_text.set(f'{self.start_pc:04X}')
   self.history.clear()
   self.status.config(text=f'Reset to {self.start_pc:04X}. F5 runs, F7 steps.')
   self.refresh()
  def pause(self):
-  self.running=False
-  if self.job is not None:self.root.after_cancel(self.job);self.job=None
- def execute(self):
+  if self.job is not None:
+   self.root.after_cancel(self.job)
+   self.job=None
+  if self.running:
+   self.running=False
+   self.refresh()
+ def step(self):
+  self.pause()
+  self.follow.set(True)
   try:
-   line=self.cpu.step();self.history.append(line)
-   if not self.running:self.status.config(text=line)
-   return True
-  except Exception as e:self.pause();self.status.config(text=str(e));return False
- def step(self):self.pause();self.execute();self.refresh()
+   line=self.cpu.step()
+   self.history.append(line)
+   self.status.config(text=line)
+  except Exception as exc:self.status.config(text=str(exc))
+  self.refresh()
  def run(self):
-  if not self.running:self.running=True;self.tick(True)
+  if self.running:return
+  self.running=True
+  self.next_frame=self.next_inspection=0
+  self.idling=False
+  self.tick(True)
  def tick(self,first=False):
   self.job=None
   if not self.running:return
-  try:count=max(1,min(4096,self.speed.get()))
-  except tk.TclError:count=64
+  fast=self.full_speed.get()
+  if fast:
+   # Give Tk control at least once per short time slice. Redraw separately
+   # from CPU execution so the debugger does not set the simulated clock.
+   count=16384
+   deadline=perf_counter()+0.012
+  else:
+   try:count=max(1,min(4096,self.speed.get()))
+   except tk.TclError:count=64
+  cpu=self.cpu
+  step=cpu.step
+  record=self.history.append
+  stops=self.breakpoints
   waits=0
-  for i in range(count):
-   if self.cpu.pc in self.breakpoints and not(first and i==0):self.pause();self.status.config(text=f'Breakpoint at {self.cpu.pc:04X}');break
-   if not self.execute():break
-   if self.cpu.standby:
-    waits+=1
-    if waits>=4 or (self.cpu.mem[0xf042] and not (self.cpu.key_queue or self.cpu.key_ticks or self.cpu.held)):break
-  if self.running:self.status.config(text=self.history[-1])
-  self.refresh()
-  if self.running:self.job=self.root.after(15 if self.cpu.rom else 40,self.tick)
+  idle=False
+  try:
+   for i in range(count):
+    if stops and cpu.pc in stops and not (first and i==0):
+     self.status.config(text=f'Breakpoint at {cpu.pc:04X}')
+     self.pause()
+     return
+    record(step())
+    if cpu.standby:
+     waits+=1
+     if not (cpu.key_queue or cpu.key_ticks):
+      if cpu.mem[0xf042] and not cpu.held:
+       idle=True
+       break
+      if not fast and waits>=4:break
+    if fast and (i&255)==255 and perf_counter()>=deadline:break
+  except Exception as exc:
+   self.status.config(text=str(exc))
+   self.pause()
+   return
+  now=perf_counter()
+  newly_idle=idle and not self.idling
+  self.idling=idle
+  if not fast or now>=self.next_frame or newly_idle:
+   # Keep the LCD responsive while limiting expensive debugger scrolling.
+   if not fast or newly_idle or now>=self.next_inspection:
+    self.status.config(text=self.history[-1])
+    self.refresh()
+    self.next_inspection=perf_counter()+0.125
+   else:self.refresh_face()
+   self.next_frame=perf_counter()+(0.125 if idle else 1/30)
+  if fast:delay=15 if idle else 1
+  else:delay=1 if cpu.key_queue or cpu.key_ticks else (15 if cpu.rom else 40)
+  self.job=self.root.after(delay,self.tick)
  def rebuild(self):
-  self.tree.delete(*self.tree.get_children());p=0
-  while p<len(self.cpu.code):
-   if self.cpu.rom and p<6:
-    size=2
-    op=('Initial SP','Reset PC','BRK PC')[p//2]
-   else:size,op=decode(self.cpu.code,p)
-   self.tree.insert('', 'end',iid=str(p),values=(f'{p:04X}',self.cpu.code[p:p+size].hex(' ').upper(),op));p+=size
+  self.tree.load(self.cpu)
   self.oldpc=None
  def breakpoint(self):
   sel=self.tree.selection()
   if not sel:return
-  p=int(sel[0]);self.breakpoints.symmetric_difference_update({p});self.tree.item(sel[0],tags=('bp',) if p in self.breakpoints else ())
+  p=int(sel[0])
+  self.breakpoints.symmetric_difference_update({p})
+  self.tree.item(sel[0],tags=self.tree.row_tags(p))
  def edit(self):
   self.pause()
   try:
@@ -623,17 +1079,21 @@ class App:
    self.cpu.mem[a]=int(v,16);self.refresh()
   except Exception as e:messagebox.showerror('Invalid byte',str(e))
  def release_all(self):
-  self.cpu.key_queue.clear()
-  self.cpu.key_ticks=0
-  self.cpu.latched.clear()
-  self.blur()
-  self.cpu.raw_ki=None
-  self.cpu.mem[0xf041]=0
+  self.cpu.clear_keys()
   self.refresh()
  def blur(self,event=None):
   self.cpu.held.clear()
   self.cpu.scan()
+ def key_hint(self,key):
+  if key=='ON':text='ON    Start or resume execution (F5)'
+  elif key:text=f'Macro key    {key}     ·     F6 opens input macros'
+  elif self.cpu.rom:text='ROM mode. Click once per key or press F6 for input macros.'
+  else:text='Click to latch a key. Focus the calculator for arrows. F6 opens macros.'
+  self.hint.config(text=text)
  def toggle(self,key):
+  if key=='ON':
+   self.run()
+   return
   self.cpu.raw_ki=None
   if self.cpu.rom:self.cpu.key_queue.append(key)
   else:self.cpu.latched.symmetric_difference_update({key})
@@ -651,36 +1111,48 @@ class App:
   try:
    b=bytes.fromhex(v)
    if len(b)!=2:raise ValueError('Enter exactly two bytes')
-   self.cpu.latched.clear();self.cpu.raw_ki=b[0];self.cpu.mem[0xf040:0xf042]=b;self.refresh()
+   self.cpu.clear_keys();self.cpu.raw_ki=b[0];self.cpu.mem[0xf040:0xf042]=b;self.refresh()
   except ValueError as e:messagebox.showerror('Invalid input',str(e))
  def export(self):
   f=filedialog.asksaveasfilename(defaultextension='.bin');
   if f:Path(f).write_bytes(self.cpu.mem[0xf800:0xfa00])
+ def refresh_face(self):
+  c=self.cpu
+  self.screen.display(bytes(c.mem[0xf800:0xfa00]))
+  pending=len(c.key_queue)
+  if c.active_key:progress=f'{c.active_key} down   ·   {pending} queued'
+  elif pending:progress=f'{pending} queued'
+  elif c.key_ticks:progress='Releasing key…'
+  else:progress='Queue empty'
+  self.macros.progress.configure(text=progress)
+  pressed=c.held | c.latched
+  if c.active_key:pressed.add(c.active_key)
+  self.screen.pressed(pressed)
  def refresh(self):
   c=self.cpu
+  self.refresh_face()
   self.kistatus.config(text=f"KO {c.mem[0xf046]:02X}   KI {c.scan():02X}   "+("Matrix" if c.raw_ki is None else "Raw"))
-  for key,button in self.buttons.items():
-   button.config(relief='sunken' if key in c.held or key in c.latched else 'raised')
-  self.reg.config(text='  '.join(f'R{i}:{v:02X}' for i,v in enumerate(c.r[:8]))+'\n'+'  '.join(f'R{i+8}:{v:02X}' for i,v in enumerate(c.r[8:]))+f'\nPC:{c.pc:04X} SP:{c.sp:04X} EA:{c.ea:04X} C:{c.c} Z:{c.z} S:{c.s} OV:{c.ov} Steps:{c.steps}')
-  data=bytes(c.mem[0xf800:0xfa00])
-  if data!=self.last_pixels:
-   for y in range(32):
-    for x in range(96):
-     i=y*16+x//8;mask=128>>(x%8)
-     if self.last_pixels is None or (data[i]^self.last_pixels[i])&mask:self.screen.itemconfig(self.pixels[y*96+x],fill='#263522' if data[i]&mask else '#b8c5a1')
-   self.last_pixels=data
-  try:
-   a=int(self.addr.get(),16)&65535;self.dump.config(text='\n'.join(f'{(a+i)&65535:04X}: '+' '.join(f'{c.mem[(a+i+j)&65535]:02X}' for j in range(16)) for i in range(0,128,16)))
-  except ValueError:self.dump.config(text='Invalid address')
-  if self.oldpc is not None and self.tree.exists(str(self.oldpc)):self.tree.item(str(self.oldpc),tags=('bp',) if self.oldpc in self.breakpoints else ())
-  # A manually chosen entry can lie inside a linear sweep's two-word instruction.
-  if 0<=c.pc<=len(c.code)-2 and not self.tree.exists(str(c.pc)):
-   from bisect import bisect_left
-   idx=bisect_left(list(map(int,self.tree.get_children())),c.pc)
-   size,op=decode(c.code,c.pc)
-   self.tree.insert('',idx,iid=str(c.pc),values=(f'{c.pc:04X}',c.code[c.pc:c.pc+size].hex(' ').upper(),op))
-  if self.tree.exists(str(c.pc)):self.tree.item(str(c.pc),tags=('pc',));self.tree.see(str(c.pc))
-  self.oldpc=c.pc;self.trace.delete('1.0','end');self.trace.insert('1.0','\n'.join(self.history));self.trace.see('end')
+  regs=[f'R{i}:{v:02X}'.ljust(6) for i,v in enumerate(c.r)]
+  self.reg.config(text=' '.join(regs[:8])+'\n'+' '.join(regs[8:])+f'\nPC:{c.pc:04X} SP:{c.sp:04X} EA:{c.ea:04X} C:{c.c} Z:{c.z} S:{c.s} OV:{c.ov} Steps:{c.steps}')
+  tab=self.tabs.select()
+  if tab==str(self.memory):
+   try:
+    a=int(self.addr.get(),16)&65535
+    self.dump.config(text='\n'.join(f'{(a+i)&65535:04X}: '+' '.join(f'{c.mem[(a+i+j)&65535]:02X}' for j in range(16)) for i in range(0,256,16)))
+   except ValueError:self.dump.config(text='Invalid address')
+  if tab==str(self.dis) and (self.oldpc!=c.pc or not self.running):
+   if self.oldpc is not None and self.tree.exists(str(self.oldpc)):
+    self.tree.item(str(self.oldpc),tags=('bp',) if self.oldpc in self.breakpoints else ())
+   self.tree.current=c.pc
+   if self.follow.get():self.tree.ensure(c.pc)
+   if self.tree.exists(str(c.pc)):
+    self.tree.item(str(c.pc),tags=self.tree.row_tags(c.pc))
+    if self.follow.get():self.tree.see(str(c.pc))
+   self.oldpc=c.pc
+  if tab==str(self.hist):
+   self.trace.delete('1.0','end')
+   self.trace.insert('1.0','\n'.join(self.history))
+   self.trace.see('end')
 if __name__=='__main__':
  if '--test' in sys.argv:
   c=CPU(demo());[c.step() for _ in range(10)];assert c.mem[0xf800]==255 and c.mem[0xf810]==255
