@@ -26,6 +26,12 @@ On Linux or macOS, use `python3 emulator.py`. Select **Pong** and press **F5**. 
 - Double-click a disassembly row to toggle a breakpoint. **F5** resumes.
 - Enter a hexadecimal address such as `F810` in the memory inspector to check display data.
 
+## Boot a calculator ROM
+
+Choose **Open ROM**, select your own firmware dump and press **F5**. Wait for the calculator cursor, then click **1**, **+**, **2**, **=** once each. Each click queues a press and release. ROM mode sets Batch to 4096 when you switch from a raw program. No firmware is bundled.
+
+The first two little-endian words supply the initial stack pointer and reset PC. Starting at zero instead can send execution into text or tables and stop on a misleading instruction such as `B Cadr`. **Open BIN** prompts when it detects likely firmware. Choose **Yes** to use the vectors or **No** to run a raw program at zero.
+
 ## Start at a different PC
 
 Load a program first. Enter an even hexadecimal byte offset such as `0004`, `0x04` or `04h`. Assembly builds also accept labels such as `_snake_main`. Numeric offsets are relative to the start of the loaded code image.
@@ -45,17 +51,17 @@ The assembler and simulator share `opcodes.csv`. The optional `fxes.h` header pr
 
 ## Check the installation
 
-Run `python emulator.py --test` to check the display demo, the original Pong binary checksum, simulated Pong execution and a memory load/store round trip. The checksum applies to the unmodified example.
+Run `python emulator.py --test` to check the display demo, the original Pong binary checksum, simulated Pong execution a memory load/store round trip and synthetic ROM startup. The checksum applies to the unmodified example.
 
 ## Limits
 
-The simulator implements part of the instruction set with flat data memory. It does not boot calculator firmware or emulate precise hardware timing. Raw KI injection overrides the low matrix byte until a key is selected or all keys are released. Physical fx-991ES PLUS 2nd Edition compatibility remains unverified.
+ROM support is experimental. One 128 KiB ES Plus image booted and evaluated 1 + 2 in a headless test. The simulator implements only part of the instruction set and approximates timers, standby and wake events. Other images and calculator functions may stop or behave differently. Raw KI injection overrides the low matrix byte until a key is selected or all keys are released. Physical fx-991ES PLUS 2nd Edition compatibility remains unverified.
 
 ## Keyboard preview
 
-The [ES/ES+ keyboard diagram](https://casiocalc.wikidot.com/keyboard) maps 49 keys. Click any button to latch it, then click again to release. For momentary arrows, click the LCD and hold a direction. Release all clears the raw override and held keys. Pong only draws the paddles.
+The [ES/ES+ keyboard diagram](https://casiocalc.wikidot.com/keyboard) maps 49 keys. In raw program mode, click any button to latch it, then click again to release. For momentary arrows, click the LCD and hold a direction. Release all clears the raw override and held keys. Pong only draws the paddles.
 
-To test without a program, pause, edit F046 to 04, then click UP. KI should change from FF to 7F. LEFT alone gives BF. Both give 3F. Selecting multiple columns combines the inputs. The simulator models ideal switches without ghosting, scan delays, wake interrupts or board identification pins.
+To test without a program, pause, edit F046 to 04, then click UP. KI should change from FF to 7F. LEFT alone gives BF. Both give 3F. Selecting multiple columns combines the inputs. The simulator models ideal switches without ghosting, scan delays or board identification pins.
 
 In C, select a column before testing a key. Other keys in the same row share its input bit. This example assumes the simulated response is immediate.
 

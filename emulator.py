@@ -208,9 +208,21 @@ def lookup(word):
  return None
 
 class CPU:
- def __init__(self,code=b''):
+ def __init__(self,code=b'',rom=False):
   self.code=code; self.r=[0]*16; self.mem=bytearray(65536); self.pc=0; self.sp=0x8dfe; self.c=self.z=self.s=self.ov=self.hc=0; self.steps=0; self.ea=0
   self.lr=self.elr=self.epsw=self.mie=self.level=0
+  self.rom=rom
+  self.dsr=0
+  self.prefix=None
+  if rom:
+   if len(code)<6:raise ValueError('Missing ROM reset vectors')
+   self.sp,self.pc=struct.unpack_from('<HH',code)
+   if self.pc<6 or self.pc%2 or self.pc+2>len(code):raise ValueError(f'Invalid reset PC {self.pc:04X}')
+   size=min(0x8000,len(code))
+   self.mem[:size]=code[:size]
+  self.key_queue=deque()
+  self.key_ticks=0
+  self.standby=False
   self.held=set()
   self.latched=set()
   self.raw_ki=None
@@ -223,6 +235,18 @@ class CPU:
     value &= ~row
   self.mem[0xF040]=value if self.raw_ki is None else self.raw_ki
   return self.mem[0xF040]
+ def wake(self):
+  # Approximate standby intervals. Hold each button through the scan/debounce
+  # cycle, then provide a release gap before accepting another queued key.
+  self.standby=False
+  if self.key_ticks:
+   self.key_ticks-=1
+   if self.key_ticks==20:self.latched.clear()
+  if not self.key_ticks and self.key_queue:
+   self.latched={self.key_queue.popleft()}
+   self.key_ticks=44
+  if self.mem[0xf042] & ~self.scan():self.mem[0xf014]|=2
+
  def get(self,n,w=8): return sum(self.r[n+i]<<(8*i) for i in range(w//8))
  def put(self,n,v,w=8):
   for i in range(w//8):self.r[n+i]=(v>>(8*i))&255
@@ -236,7 +260,9 @@ class CPU:
   self.sp=(self.sp-slot)&65535
   for i in range(size): self.mem[(self.sp+i)&65535]=(value>>(8*i))&255
  def step(self):
+  if self.standby:self.wake()
   p=self.pc
+  if p<0:raise RuntimeError('PC below image')
   if p==len(self.code):raise RuntimeError("Program finished")
   if p+2>len(self.code): raise RuntimeError('End of code image')
   word=int.from_bytes(self.code[p:p+2],'little'); n=(word>>8)&15;m=(word>>4)&15; imm=word&255
@@ -246,16 +272,64 @@ class CPU:
   size=int(row['length_bytes']); nextpc=p+size
   if nextpc>len(self.code):raise RuntimeError('Truncated instruction')
   w=16 if a=='ERn' else 8; mask=(1<<w)-1
-  if op=='NOP':pass
+  seg=p&0xf0000
+  data_segment=self.prefix or 0
+  ext=int.from_bytes(self.code[p+2:p+4],'little') if size==4 else 0
+  if op=='DSR_PREFIX':
+   if a=='Rd':self.dsr=self.r[m]
+   elif a=='#imm8':self.dsr=imm
+   self.prefix=self.dsr
+  elif op=='LEA':
+   self.ea=(ext+(0 if a=='Dadr' else self.get(m,16)))&65535
+  elif op=='NOP':pass
+  elif op in ('TB','SB','RB'):
+   maskbit=1<<(m&7)
+   obj=self.mem if a=='Dbitadr' else self.r
+   index=ext if a=='Dbitadr' else n
+   self.z=int(not (obj[index]&maskbit))
+   if op=='SB':obj[index]|=maskbit
+   if op=='RB':obj[index]&=~maskbit
+  elif op in ('EI','DI'):self.mie=int(op=='EI')
+  elif op in ('SC','RC','CPLC'):self.c={'SC':1,'RC':0,'CPLC':1-self.c}[op]
+  elif op=='MOV' and a=='PSW':
+   value=self.r[m] if b=='Rm' else imm
+   self.c,self.z,self.s,self.ov,self.mie,self.hc=[(value>>j)&1 for j in range(7,1,-1)]
+   self.level=value&3
+  elif op=='MOV' and b=='PSW':
+   self.r[n]=self.c*128+self.z*64+self.s*32+self.ov*16+self.mie*8+self.hc*4+self.level
+  elif op=='MUL':
+   value=self.r[n]*self.r[m]
+   self.put(n,value,16);self.z=int(value==0)
+  elif op in ('INC','DEC'):
+   x=self.mem[self.ea]
+   v=(x+(1 if op=='INC' else -1))&255
+   self.ov=int(x==(127 if op=='INC' else 128))
+   self.hc=int((x&15)==(15 if op=='INC' else 0))
+   self.flags(v,8)
+   if not (self.rom and self.ea<0x8000):self.mem[self.ea]=v
+  elif op in ('DAA','DAS'):
+   x=self.r[n]
+   low=6 if self.hc or (x&15)>9 else 0
+   self.c=int(bool(self.c or x>=0xa0 or (op=="DAA" and not self.hc and x>0x99)))
+   adj=low+96*self.c
+   self.hc=int((x&15)+low>15 if op=='DAA' else (x&15)<low)
+   self.r[n]=(x+adj if op=='DAA' else x-adj)&255
+   self.flags(self.r[n],8)
+  elif op=='NEG':
+   x=self.r[n]
+   self.r[n]=(-x)&255
+   self.c=int(x!=0);self.hc=int(bool(x&15));self.ov=int(x==128)
+   self.flags(self.r[n],8)
   elif op in CONTROL:
    if a=='register_list':
     if not n: raise RuntimeError('Empty control register list')
     for reg,bit in CONTROL[op].items():
      if not n&bit:continue
-     if op=='PUSH': self.stack(2,getattr(self,reg.lower()))
+     slot=4 if self.rom and reg in ('LR','ELR','PC') else 2
+     if op=='PUSH': self.stack(slot,getattr(self,reg.lower()))
      else:
-      value=self.stack(2)
-      if reg=='PC': nextpc=value&65534
+      value=self.stack(slot)
+      if reg=='PC': nextpc=value&0xffffe
       elif reg=='PSW':
        self.c,self.z,self.s,self.ov,self.mie,self.hc=[(value>>j)&1 for j in range(7,1,-1)]
        self.level=value&3
@@ -265,11 +339,11 @@ class CPU:
     if op=='PUSH':self.stack(width//8,self.get(n,width))
     else:self.put(n,self.stack(width//8),width)
   elif op in ('B','BL'):
-   target=self.get(m,16) if a=='ERn' else (n<<16)|int.from_bytes(self.code[p+2:p+4],'little')
-   if target>65535:raise RuntimeError('Only the small code model is supported')
+   target=(seg|self.get(m,16)) if a=='ERn' else (n<<16)|ext
+   if (target&~1)+2>len(self.code) and target!=len(self.code):raise RuntimeError(f'{op} at {p:05X} targets {target:05X} outside image. Check ROM mode and start PC.')
    if op=='BL': self.lr=nextpc
-   nextpc=target&65534
-  elif op=='RT': nextpc=self.lr&65534
+   nextpc=target&~1
+  elif op=='RT': nextpc=self.lr&~1
   elif op=='ADD' and a=='SP':self.sp=(self.sp+signed(imm,8))&65535
   elif op=='MOV' and b=='SP':self.put(n,self.sp,16)
   elif op=='MOV' and a=='SP':self.sp=self.get(m,16)
@@ -311,10 +385,17 @@ class CPU:
    elif b in ('[EA]','[EA+]'):addr=self.ea
    elif b in ('Disp6[BP]','Disp6[FP]'):addr=self.get(12 if b=='Disp6[BP]' else 14,16)+signed(imm&63,6)
    else:raise RuntimeError('Unsupported memory addressing '+b)
-   if op=='ST':
+   addr &= 65535
+   if data_segment:
+    full=(data_segment<<16)|addr
+    if not self.rom or full+w//8>len(self.code):raise RuntimeError(f'Unmapped data at {full:06X} from PC {p:05X}')
+    if op=='ST':raise RuntimeError(f'Write to ROM at {full:06X}')
+    v=int.from_bytes(self.code[full:full+w//8],'little')
+    self.put(n,v,w);self.flags(v,w)
+   elif op=='ST' and not (self.rom and addr<0x8000):
     for i in range(w//8):self.mem[(addr+i)&65535]=(self.get(n,w)>>(8*i))&255
     self.scan()
-   else:
+   elif op=='L':
     self.scan()
     v=sum(self.mem[(addr+i)&65535]<<(8*i) for i in range(w//8));self.put(n,v,w);self.flags(v,w)
    if b=='[EA+]':self.ea=(self.ea+w//8)&65535
@@ -322,19 +403,33 @@ class CPU:
    c,z,s,o=self.c,self.z,self.s,self.ov; cond=[not c,c,not c and not z,z or c,not(s^o),s^o,not((s^o) or z),(s^o) or z,not z,z,not o,o,not s,s,True][n]
    if cond:nextpc+=signed(imm,8)*2
   else:raise RuntimeError(f'Unimplemented {op} {a},{b} ({word:04X}) at {p:04X}')
-  self.pc=nextpc;self.steps+=1;return f'{p:04X}: {word:04X}  {op} {a} {b}'
+  if self.rom and self.mem[0xf009]==2:
+   self.mem[0xf009]=0
+   self.standby=True
+  if op!='DSR_PREFIX': self.prefix=None
+  if self.rom and op not in ('B','BL','RT','POP'):nextpc=seg|(nextpc&65535)
+  self.pc=nextpc
+  self.steps+=1
+  args=f'{nextpc:05X}' if op in ('B','BL') else f'{a} {b}'
+  return f'{p:04X}: {word:04X}  {op} {args}'
 def demo():
  # MOV ER2,#0; MOV R2,#00; MOV R3,#F8; MOV R0,#FF; ST R0,[ER2]; ADD ER2,#16; BAL back to store
  return b''.join(x.to_bytes(2,'little') for x in [0xE200,0x0200,0x03F8,0x00FF,0x9021,0xE290,0xCEFD])
 def decode(code,p):
  word=int.from_bytes(code[p:p+2],'little')
- for row in ROWS:
-  if word&int(row['word1_mask'],16)!=int(row['word1_value'],16):continue
-  if row['mnemonic']=='EXTBW' and ((word>>8)&15)!=((word>>4)&15)+1:continue
-  size=int(row['length_bytes'])
-  if p+size>len(code):break
-  return size, f"{row['mnemonic']} {row['operand1']} {row['operand2']}"
+ row=lookup(word)
+ if row and p+int(row['length_bytes'])<=len(code):
+  if row['operand1']=='Cadr':
+   target=(((word>>8)&15)<<16)|int.from_bytes(code[p+2:p+4],'little')
+   return 4, f"{row['mnemonic']} {target&~1:05X}"
+  return int(row['length_bytes']), f"{row['mnemonic']} {row['operand1']} {row['operand2']}"
  return 2,'UNKNOWN / truncated'
+
+def looks_like_rom(code):
+ if len(code) not in (65536,131072):return False
+ sp,pc=struct.unpack_from('<HH',code)
+ return 0x8000<=sp<=0x8e00 and 6<=pc<len(code)-1 and pc%2==0
+
 def parse_pc(text,code,listing=''):
  """Return an even byte offset within this image, including alternate entry points."""
  token=text.strip().upper()
@@ -364,6 +459,7 @@ class App:
   self.symbol_listing=''
   pcbar=ttk.Frame(self.root,padding=(8,0,8,4))
   pcbar.pack(fill='x')
+  ttk.Button(pcbar,text='Open ROM',command=lambda:self.open(True)).pack(side='left',padx=5)
   ttk.Label(pcbar,text='PC (hex or label)').pack(side='left')
   field=ttk.Entry(pcbar,textvariable=self.pc_text,width=18)
   field.pack(side='left',padx=6)
@@ -382,7 +478,8 @@ class App:
   self.kistatus=ttk.Label(controls); self.kistatus.pack(side='left')
   ttk.Button(controls,text='Raw KI',command=self.keys).pack(side='right')
   ttk.Button(controls,text='Release all',command=self.release_all).pack(side='right')
-  ttk.Label(left,text='Click to latch or release a key. Hold arrow keys while the display has focus.').pack()
+  self.hint=ttk.Label(left,text='Click to latch or release a key. Hold arrow keys while the display has focus.')
+  self.hint.pack()
   pad=ttk.Frame(left); pad.pack()
   self.buttons={}
   for i,row in enumerate(KEY_GRID):
@@ -402,17 +499,33 @@ class App:
   hist=ttk.Frame(tabs);tabs.add(hist,text='Execution history');self.trace=tk.Text(hist,font=('Consolas',10),wrap='none');self.trace.pack(fill='both',expand=True)
   src=ttk.Frame(tabs);tabs.add(src,text='Assembly listing');self.listing=tk.Text(src,font=('Consolas',10),wrap='none');self.listing.pack(fill='both',expand=True)
   self.status=ttk.Label(self.root,wraplength=1000);self.status.pack(fill='x',padx=8,pady=6);self.root.bind('<F7>',lambda e:self.step());self.root.bind('<F5>',lambda e:self.run());self.root.bind('<F8>',lambda e:self.pause());self.rebuild();self.refresh()
- def load(self,code,label,listing=''):
-  self.start_pc=0
+ def load(self,code,label,listing='',rom=False):
+  cpu=CPU(code,rom)
+  self.pause()
+  if rom!=self.cpu.rom:self.speed.set(4096 if rom else 64)
+  self.cpu=cpu
+  self.start_pc=cpu.pc
   self.symbol_listing=listing
-  self.pc_text.set('0000')
-  self.pc_note.set('Reset PC: 0000')
-  self.pause();self.cpu=CPU(code);self.breakpoints.clear();self.history.clear();self.listing.delete('1.0','end');self.listing.insert('1.0',listing);self.rebuild();self.status.config(text=label);self.refresh()
- def open(self):
-  f=filedialog.askopenfilename(filetypes=[('Binary','*.bin'),('All files','*')]);
-  if f:
-   try:self.load(Path(f).read_bytes(),f)
-   except Exception as e:messagebox.showerror('Load failed',str(e))
+  self.pc_text.set(f'{cpu.pc:04X}')
+  self.pc_note.set(f'Reset PC: {cpu.pc:04X}')
+  self.hint.config(text='ROM mode: F5 to run. Click once per key. Timers and wake events are approximate.' if rom else 'Click to latch or release a key. Hold arrows with the LCD focused.')
+  self.breakpoints.clear()
+  self.history.clear()
+  self.listing.delete('1.0','end')
+  self.listing.insert('1.0',listing)
+  self.rebuild()
+  self.status.config(text=f'{label}   PC {cpu.pc:04X}   SP {cpu.sp:04X}')
+  self.refresh()
+ def open(self,rom=False):
+  self.pause()
+  f=filedialog.askopenfilename(filetypes=[('Binary','*.bin'),('All files','*')])
+  if not f:return
+  try:
+   code=Path(f).read_bytes()
+   if not rom and looks_like_rom(code):
+    rom=messagebox.askyesno('ROM reset vectors detected','Use firmware reset vectors? Select No for a raw program at zero.')
+   self.load(code,f,rom=rom)
+  except Exception as e:messagebox.showerror('Load failed',str(e))
  def build(self):
   f=filedialog.askopenfilename(filetypes=[('Assembly or C','*.asm *.c'),('All files','*')]);
   if not f:return
@@ -449,12 +562,14 @@ class App:
    self.reset()
   else:
    self.history.append(f'Jump {self.cpu.pc:04X} -> {target:04X}')
+   self.cpu.prefix=None
+   self.cpu.standby=False
    self.cpu.pc=target
    self.status.config(text=f'Paused at {target:04X}. Registers and memory preserved.')
    self.refresh()
  def reset(self):
   self.pause()
-  self.cpu=CPU(self.cpu.code)
+  self.cpu=CPU(self.cpu.code,self.cpu.rom)
   self.cpu.pc=self.start_pc
   self.pc_text.set(f'{self.start_pc:04X}')
   self.history.clear()
@@ -477,16 +592,24 @@ class App:
   if not self.running:return
   try:count=max(1,min(4096,self.speed.get()))
   except tk.TclError:count=64
+  waits=0
   for i in range(count):
    if self.cpu.pc in self.breakpoints and not(first and i==0):self.pause();self.status.config(text=f'Breakpoint at {self.cpu.pc:04X}');break
    if not self.execute():break
+   if self.cpu.standby:
+    waits+=1
+    if waits>=4 or (self.cpu.mem[0xf042] and not (self.cpu.key_queue or self.cpu.key_ticks or self.cpu.held)):break
   if self.running:self.status.config(text=self.history[-1])
   self.refresh()
-  if self.running:self.job=self.root.after(40,self.tick)
+  if self.running:self.job=self.root.after(15 if self.cpu.rom else 40,self.tick)
  def rebuild(self):
   self.tree.delete(*self.tree.get_children());p=0
   while p<len(self.cpu.code):
-   size,op=decode(self.cpu.code,p);self.tree.insert('', 'end',iid=str(p),values=(f'{p:04X}',self.cpu.code[p:p+size].hex(' ').upper(),op));p+=size
+   if self.cpu.rom and p<6:
+    size=2
+    op=('Initial SP','Reset PC','BRK PC')[p//2]
+   else:size,op=decode(self.cpu.code,p)
+   self.tree.insert('', 'end',iid=str(p),values=(f'{p:04X}',self.cpu.code[p:p+size].hex(' ').upper(),op));p+=size
   self.oldpc=None
  def breakpoint(self):
   sel=self.tree.selection()
@@ -500,6 +623,8 @@ class App:
    self.cpu.mem[a]=int(v,16);self.refresh()
   except Exception as e:messagebox.showerror('Invalid byte',str(e))
  def release_all(self):
+  self.cpu.key_queue.clear()
+  self.cpu.key_ticks=0
   self.cpu.latched.clear()
   self.blur()
   self.cpu.raw_ki=None
@@ -510,7 +635,8 @@ class App:
   self.cpu.scan()
  def toggle(self,key):
   self.cpu.raw_ki=None
-  self.cpu.latched.symmetric_difference_update({key})
+  if self.cpu.rom:self.cpu.key_queue.append(key)
+  else:self.cpu.latched.symmetric_difference_update({key})
   self.screen.focus_set()
   self.refresh()
  def arrow(self,event,down):
@@ -586,6 +712,22 @@ if __name__=='__main__':
    try:parse_pc(token,code,listing)
    except ValueError:pass
    else:raise AssertionError(token)
+  image=bytearray(131072)
+  struct.pack_into('<HHH',image,0,0x8df0,6,6)
+  struct.pack_into('<HHHHHH',image,6,0xe301,0x9010,6,0xf101,0,0xfe8f)
+  struct.pack_into('<HHHH',image,65536,0xf8ce,0xf28e,0,0x42)
+  c=CPU(image,True)
+  assert c.pc==6 and c.sp==0x8df0 and CPU(image).pc==0
+  for _ in range(5):c.step()
+  assert c.r[0]==0x42 and c.pc==16 and c.sp==0x8df0
+  c.mem[0xf042]=255
+  c.mem[0xf046]=1
+  c.key_queue.append('1')
+  c.wake()
+  assert c.mem[0xf014]&2 and c.scan()==254
+  for _ in range(24):c.wake()
+  assert c.scan()==255
+  print('ROM reset, segmented call, data and key tests passed')
   print('Demo, Pong, load/store, keyboard, stack and PC tests passed')
  else:
   a=App();a.root.mainloop()
